@@ -179,17 +179,26 @@ def open_log(path):
 
 
 def struct_schemas(reader):
-    ids, schemas = {}, {}
+    # {prefix: {type: fields}}; prefix is whatever precedes /.schema/struct:, e.g. "" or "NT:"
+    ids, scopes = {}, {}
     for r in reader:
         e = r.getEntry()
         if e == 0:
-            if r.isStart() and (d := r.getStartData()).name.startswith(SCHEMA_PREFIX):
-                ids[d.entry] = d.name[len(SCHEMA_PREFIX) :]
+            if r.isStart() and (i := (d := r.getStartData()).name.find(SCHEMA_PREFIX)) >= 0:
+                ids[d.entry] = d.name[:i], d.name[i + len(SCHEMA_PREFIX) :]
             elif r.isFinish():
                 ids.pop(r.getFinishEntry(), None)
         elif e in ids:
-            schemas[ids[e]] = parse_schema(r.getString())
-    return schemas
+            prefix, name = ids[e]
+            scopes.setdefault(prefix, {})[name] = parse_schema(r.getString())
+    return scopes
+
+
+def schemas_for(scopes, name):
+    # an entry uses the schemas under its own (longest matching) prefix; types missing there
+    # fall back to other prefixes, earliest-logged prefix first
+    prefix = max((p for p in scopes if name.startswith(p)), key=len, default=None)
+    return {k: v for s in reversed(scopes.values()) for k, v in s.items()} | scopes.get(prefix, {})
 
 
 def info(path, name):
@@ -199,7 +208,7 @@ def info(path, name):
         if e == 0:
             if r.isStart():
                 d = r.getStartData()
-                if not d.name.startswith("/.schema/"):
+                if "/.schema/" not in d.name:
                     s = stats.setdefault(d.name, {"name": d.name, "type": d.type, "metadata": d.metadata, "count": 0, "first": math.inf, "last": -math.inf})
                     if not s["count"]:
                         s.update(type=d.type, metadata=d.metadata)
@@ -233,15 +242,15 @@ def info(path, name):
 
 def read(path, patterns, start, end, limit):
     reader, count, live = open_log(path), 0, {}
-    schemas = struct_schemas(reader)
+    scopes = struct_schemas(reader)
     for r in reader:
         e = r.getEntry()
         if e == 0:
             if r.isStart():
                 d = r.getStartData()
                 wanted = not patterns or any(fnmatch.fnmatchcase(d.name, p) for p in patterns)
-                if wanted and not d.name.startswith("/.schema/"):
-                    live[d.entry] = (d.name, decoder(d.type, schemas))
+                if wanted and "/.schema/" not in d.name:
+                    live[d.entry] = (d.name, decoder(d.type, schemas_for(scopes, d.name)))
                 else:
                     live.pop(d.entry, None)
             elif r.isFinish():

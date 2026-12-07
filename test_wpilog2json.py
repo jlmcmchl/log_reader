@@ -117,6 +117,40 @@ def test_filters(log_file):
     assert len(read(log_file, "--limit", 3)) == 3
 
 
+@pytest.fixture(scope="module")
+def prefixed_log(tmp_path_factory):
+    path = tmp_path_factory.mktemp("logs") / "prefixed.wpilog"
+    log = wpiutil.DataLogWriter(str(path))
+    ids = {name: log.start(name, type, "", 1) for name, type in [
+        ("/.schema/struct:Inner", "structschema"),
+        ("/.schema/struct:Only", "structschema"),
+        ("NT:/.schema/struct:Inner", "structschema"),
+        ("NT:/.schema/struct:Pair", "structschema"),
+        ("/inner", "struct:Inner"),
+        ("NT:/inner", "struct:Inner"),
+        ("NT:/pair", "struct:Pair"),
+    ]}
+    log.appendRaw(ids["/.schema/struct:Inner"], INNER.encode(), 1)
+    log.appendRaw(ids["/.schema/struct:Only"], b"int8 v", 1)
+    log.appendRaw(ids["NT:/.schema/struct:Inner"], b"float x;float y", 1)
+    log.appendRaw(ids["NT:/.schema/struct:Pair"], b"Inner a;Only b", 1)
+    log.appendRaw(ids["/inner"], struct.pack("<2d", 1, 2), 1_000_000)
+    log.appendRaw(ids["NT:/inner"], struct.pack("<2f", 3, 4), 1_000_000)
+    log.appendRaw(ids["NT:/pair"], struct.pack("<2fb", 5, 6, -7), 1_000_000)
+    log.flush()
+    del log
+    return path
+
+
+def test_prefixed_schemas(prefixed_log):
+    assert values(prefixed_log, "/inner") == [{"x": 1, "y": 2}]
+    assert values(prefixed_log, "NT:/inner") == [{"x": 3, "y": 4}]
+    assert values(prefixed_log, "NT:/pair") == [{"a": {"x": 5, "y": 6}, "b": {"v": -7}}]
+    assert {r["name"] for r in read(prefixed_log)} == {"/inner", "NT:/inner", "NT:/pair"}
+    info = json.loads(run("info", prefixed_log))
+    assert [e["name"] for e in info["entries"]] == ["/inner", "NT:/inner", "NT:/pair"]
+
+
 @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
 def test_jq(log_file):
     for command in (f"{sys.executable} {SCRIPT} info {log_file} | jq -e .entries[0]", f"{sys.executable} {SCRIPT} read {log_file} | jq -c .value"):
