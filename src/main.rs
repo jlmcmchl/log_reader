@@ -993,8 +993,14 @@ Commands:
   stats     Print count, min, max and mean of numeric entries
   update    Replace this executable with the latest release
 
+Options:
+  -h, --help     Show this help
+  -V, --version  Show the version
+
 Run 'wpilog2json <COMMAND> --help' for a command's options.
 ";
+
+const VERSION: &str = concat!("wpilog2json ", env!("CARGO_PKG_VERSION"), "\n");
 
 const INFO_HELP: &str = "List entries with type, metadata, count and time range.
 
@@ -1082,6 +1088,10 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
         Some(Value(c)) if c == "update" => Cmd::Update,
         Some(Value(c)) => return Err(format!("unknown command '{}'", c.display()).into()),
         Some(Short('h') | Long("help")) => return Ok(None),
+        Some(Short('V') | Long("version")) => {
+            *help = VERSION;
+            return Ok(None);
+        }
         Some(arg) => return Err(arg.unexpected()),
         None => return Err("missing command".into()),
     };

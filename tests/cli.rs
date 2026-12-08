@@ -300,6 +300,13 @@ fn help() {
 }
 
 #[test]
+fn version() {
+    let expected = concat!("wpilog2json ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(stdout(&["--version"]), expected);
+    assert_eq!(stdout(&["-V"]), expected);
+}
+
+#[test]
 fn usage_errors() {
     let log = main_log();
     let cases: [&[&str]; 15] = [

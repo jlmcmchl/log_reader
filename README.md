@@ -38,6 +38,7 @@ wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--ev
 wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...]
 wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
 wpilog2json update
+wpilog2json --version
 ```
 
 Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
