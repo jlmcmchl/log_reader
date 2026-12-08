@@ -23,8 +23,12 @@ fn stdout(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn lines(args: &[&str]) -> Vec<Value> {
+    stdout(args).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
 fn read(args: &[&str]) -> Vec<Value> {
-    stdout(&[&["read"], args].concat()).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    lines(&[&["read"], args].concat())
 }
 
 fn values(log: &str, name: &str) -> Vec<Value> {
@@ -193,6 +197,34 @@ fn filters() {
     assert_eq!(window.iter().map(|r| r["t"].as_f64().unwrap()).collect::<Vec<_>>(), [2.0, 3.0, 4.0]);
     assert_eq!(names(&read(&[main_log(), "-e", "/bool*", "-e", "/int"])), BTreeSet::from(["/bool", "/bools", "/int"]));
     assert_eq!(read(&[main_log(), "--limit", "3"]).len(), 3);
+    assert_eq!(names(&read(&[main_log(), "-e", "/bool*", "-x", "/bools"])), BTreeSet::from(["/bool"]));
+}
+
+#[test]
+fn every() {
+    let times: Vec<f64> = read(&[main_log(), "-e", "/d*", "--every", "1.5"]).iter().map(|r| r["t"].as_f64().unwrap()).collect();
+    assert_eq!(times, [1.0, 3.0, 5.0, 1.0]);
+}
+
+#[test]
+fn info_filters() {
+    let info: Value = serde_json::from_str(&stdout(&["info", main_log(), "-e", "/d*", "-x", "/doubles"])).unwrap();
+    assert_eq!(info["entries"].as_array().unwrap().iter().map(|e| &e["name"]).collect::<Vec<_>>(), ["/double"]);
+}
+
+#[test]
+fn snapshot() {
+    let at = |t: &str| lines(&["snapshot", main_log(), "--at", t, "-e", "/d*"]);
+    assert_eq!(at("3.5"), [json!({"t": 3.0, "name": "/double", "value": 3.0}), json!({"t": 1.0, "name": "/doubles", "value": [1.5, null]})]);
+    assert_eq!(at("0.5"), Vec::<Value>::new());
+}
+
+#[test]
+fn stats() {
+    let stats = |args: &[&str]| lines(&[&["stats", main_log()], args].concat());
+    assert_eq!(stats(&["-e", "/double"]), [json!({"name": "/double", "count": 3, "min": 1.0, "max": 3.0, "mean": 2.0})]);
+    assert_eq!(stats(&["-e", "/double", "--start", "2"]), [json!({"name": "/double", "count": 2, "min": 2.0, "max": 3.0, "mean": 2.5})]);
+    assert_eq!(names(&stats(&[])), BTreeSet::from(["/double", "/float", "/int"]));
 }
 
 #[test]
@@ -252,12 +284,14 @@ fn truncated_log_stops_at_last_full_record() {
 
 #[test]
 fn help() {
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["--help"], "Read WPILib"),
         (&["-h"], "Read WPILib"),
         (&["info", "--help"], "List entries"),
         (&["read", "-h"], "Print records"),
         (&["read", "x.wpilog", "--help"], "Print records"),
+        (&["snapshot", "-h"], "Print each entry's latest"),
+        (&["stats", "-h"], "Print count"),
     ];
     for (args, first) in cases {
         assert!(stdout(args).starts_with(first), "{args:?}");
@@ -267,7 +301,7 @@ fn help() {
 #[test]
 fn usage_errors() {
     let log = main_log();
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 13] = [
         &[],
         &["bogus"],
         &["read"],
@@ -275,8 +309,12 @@ fn usage_errors() {
         &["read", log, "--limit", "-1"],
         &["read", log, "--start", "abc"],
         &["read", log, "-e"],
+        &["read", log, "--at", "1"],
         &["info", log, "extra"],
-        &["info", log, "-e", "x"],
+        &["info", log, "--start", "1"],
+        &["snapshot", log],
+        &["snapshot", log, "--at", "1", "--start", "0"],
+        &["stats", log, "--every", "1"],
     ];
     for args in cases {
         let out = run(args);

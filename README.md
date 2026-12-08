@@ -19,9 +19,13 @@ The examples below use [jq](https://jqlang.org/). On Windows, install it with `w
 ## Usage
 
 ```sh
-wpilog2json info LOG
-wpilog2json read LOG [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
+wpilog2json info LOG [-e GLOB ...] [-x GLOB ...]
+wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N]
+wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...]
+wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
 ```
+
+Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
 
 `info` prints one JSON object that lists every entry in the log:
 
@@ -38,9 +42,17 @@ wpilog2json read LOG [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
 {"t":12.34,"name":"/Drive/Pose","value":{"translation":{"x":1.2,"y":3.4},"rotation":{"value":0.5}}}
 ```
 
-- `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. You can repeat it. Without `-e`, the tool prints every entry.
 - `--start` and `--end` limit the output to a time window, in seconds.
+- `--every` thins out fast entries: for each entry, it skips records that come less than SEC after the last record it printed.
 - `--limit` stops after N records.
+
+`snapshot` prints, for each entry, its latest record at or before `--at`, in the same format as `read`, sorted by name. Entries with no record by then are left out.
+
+`stats` prints one line per `int64`, `float` and `double` entry, over the `--start`/`--end` window. NaN and ±Infinity are skipped.
+
+```json
+{"name":"/Drive/LeftVelocity","count":7482,"min":-3.91,"max":4.02,"mean":0.37}
+```
 
 ### Examples
 
@@ -50,6 +62,9 @@ wpilog2json info match.wpilog | jq -r '.entries[] | select(.metadata.unit?) | "\
 wpilog2json read match.wpilog -e '/Drive/*' --start 20 --end 25
 wpilog2json read match.wpilog -e '/RealOutputs/Odometry/RobotPose' | jq -c '[.t, .value.translation.x, .value.translation.y]'
 wpilog2json read match.wpilog -e '/DriverStation/Enabled' | jq -s 'map(select(.value)) | first'
+wpilog2json read match.wpilog -e '/RealOutputs/Odometry/*' --every 0.5
+wpilog2json snapshot match.wpilog --at 132.4 -e '/RealOutputs/*' -x '*/Pose*'
+wpilog2json stats match.wpilog -e '*Current*' | jq -s 'sort_by(-.max) | .[:5]'
 ```
 
 ### How values are printed

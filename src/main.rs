@@ -632,6 +632,24 @@ impl Kind {
         }
         Some(())
     }
+
+    fn put_or_hex(&self, out: &mut Vec<u8>, d: &[u8]) {
+        let mark = out.len();
+        if self.put(out, d).is_none() {
+            out.truncate(mark);
+            put_hex(out, d);
+        }
+    }
+}
+
+fn number(ty: &str) -> Option<fn(&[u8]) -> Option<f64>> {
+    let f: fn(&[u8]) -> Option<f64> = match ty {
+        "int64" => |d| Some(i64::from_le_bytes(scalar(d)?) as f64),
+        "float" => |d| Some(f32::from_le_bytes(scalar(d)?) as f64),
+        "double" => |d| Some(f64::from_le_bytes(scalar(d)?)),
+        _ => return None,
+    };
+    Some(f)
 }
 
 enum Tok {
@@ -707,7 +725,21 @@ fn glob(toks: &[Tok], name: &str) -> bool {
     toks[p..].iter().all(|t| matches!(t, Tok::Star))
 }
 
-fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out: &mut (impl Write + Send)) -> io::Result<()> {
+#[derive(Default)]
+struct Filter {
+    include: Vec<Vec<Tok>>,
+    exclude: Vec<Vec<Tok>>,
+}
+
+impl Filter {
+    fn wants(&self, name: &str) -> bool {
+        !name.contains("/.schema/")
+            && (self.include.is_empty() || self.include.iter().any(|p| glob(p, name)))
+            && !self.exclude.iter().any(|p| glob(p, name))
+    }
+}
+
+fn read(log: &Log, args: &Args, out: &mut (impl Write + Send)) -> io::Result<()> {
     let (full, full_rx) = mpsc::sync_channel::<Vec<u8>>(1);
     let (empty, empty_rx) = mpsc::channel::<Vec<u8>>();
     std::thread::scope(|s| {
@@ -719,7 +751,7 @@ fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out:
             }
             io::Result::Ok(())
         });
-        format_records(log, patterns, start, end, limit, |buf| {
+        format_records(log, args, |buf| {
             let next = empty_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 21));
             full.send(std::mem::replace(buf, next)).is_ok()
         });
@@ -728,20 +760,21 @@ fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out:
     })
 }
 
-fn format_records(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, mut flush: impl FnMut(&mut Vec<u8>) -> bool) {
+fn format_records(log: &Log, args: &Args, mut flush: impl FnMut(&mut Vec<u8>) -> bool) {
     let scopes = struct_schemas(log);
-    let mut live: IdMap<(Vec<u8>, Kind)> = IdMap::default();
+    let every = (args.every * 1e6) as i64;
+    let mut live: IdMap<(Vec<u8>, Kind, i64)> = IdMap::default();
     let (mut buf, mut count) = (Vec::with_capacity(1 << 21), 0);
     let (mut stamp_ts, mut stamp, mut inside) = (None, Vec::new(), false);
     for r in log.records() {
         if r.entry == 0 {
             match control(r.data) {
                 Control::Start(id, name, ty, _) => {
-                    if !name.contains("/.schema/") && (patterns.is_empty() || patterns.iter().any(|p| glob(p, name))) {
+                    if args.filter.wants(name) {
                         let mut head = b",\"name\":".to_vec();
                         put_str(&mut head, name);
                         head.extend_from_slice(b",\"value\":");
-                        live.insert(id, (head, Kind::new(ty, name, &scopes)));
+                        live.insert(id, (head, Kind::new(ty, name, &scopes), i64::MIN));
                     } else {
                         live.remove(&id);
                     }
@@ -751,29 +784,26 @@ fn format_records(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit:
                 }
                 _ => {}
             }
-        } else if let Some((head, kind)) = live.get(&r.entry) {
+        } else if let Some((head, kind, last)) = live.get_mut(&r.entry) {
             if stamp_ts != Some(r.timestamp) {
                 let t = r.timestamp as f64 / 1e6;
-                inside = start <= t && t <= end;
+                inside = args.start <= t && t <= args.end;
                 stamp.clear();
                 stamp.extend_from_slice(b"{\"t\":");
                 put_seconds(&mut stamp, r.timestamp);
                 stamp_ts = Some(r.timestamp);
             }
-            if inside {
+            if inside && (every <= 0 || r.timestamp.saturating_sub(*last) >= every) {
+                *last = r.timestamp;
                 buf.extend_from_slice(&stamp);
                 buf.extend_from_slice(head);
-                let mark = buf.len();
-                if kind.put(&mut buf, r.data).is_none() {
-                    buf.truncate(mark);
-                    put_hex(&mut buf, r.data);
-                }
+                kind.put_or_hex(&mut buf, r.data);
                 buf.extend_from_slice(b"}\n");
                 if buf.len() >= 1 << 20 && !flush(&mut buf) {
                     return;
                 }
                 count += 1;
-                if count == limit {
+                if count == args.limit {
                     break;
                 }
             }
@@ -791,12 +821,12 @@ struct Stat<'a> {
     last: i64,
 }
 
-fn info(log: &Log, file: &str, out: &mut impl Write) -> io::Result<()> {
+fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Result<()> {
     let (mut stats, mut index, mut live) = (Vec::<Stat>::new(), HashMap::new(), IdMap::default());
     for r in log.records() {
         if r.entry == 0 {
             match control(r.data) {
-                Control::Start(id, name, ty, meta) if !name.contains("/.schema/") => {
+                Control::Start(id, name, ty, meta) if filter.wants(name) => {
                     let i = *index.entry(name).or_insert_with(|| {
                         stats.push(Stat { name, ty, meta, count: 0, first: i64::MAX, last: i64::MIN });
                         stats.len() - 1
@@ -811,7 +841,7 @@ fn info(log: &Log, file: &str, out: &mut impl Write) -> io::Result<()> {
                         stats[i].meta = meta;
                     }
                 }
-                Control::Finish(id) => {
+                Control::Start(id, ..) | Control::Finish(id) => {
                     live.remove(&id);
                 }
                 _ => {}
@@ -860,72 +890,217 @@ fn info(log: &Log, file: &str, out: &mut impl Write) -> io::Result<()> {
     out.write_all(&buf)
 }
 
+fn snapshot(log: &Log, filter: &Filter, at: f64, out: &mut impl Write) -> io::Result<()> {
+    let scopes = struct_schemas(log);
+    let (mut kinds, mut live, mut latest) = (Vec::new(), IdMap::default(), HashMap::<&str, (i64, &[u8], usize)>::new());
+    for r in log.records() {
+        if r.entry == 0 {
+            match control(r.data) {
+                Control::Start(id, name, ty, _) if filter.wants(name) => {
+                    kinds.push((name, Kind::new(ty, name, &scopes)));
+                    live.insert(id, kinds.len() - 1);
+                }
+                Control::Start(id, ..) | Control::Finish(id) => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        } else if let Some(&k) = live.get(&r.entry)
+            && r.timestamp as f64 / 1e6 <= at
+            && latest.get(kinds[k].0).is_none_or(|&(t, ..)| r.timestamp >= t)
+        {
+            latest.insert(kinds[k].0, (r.timestamp, r.data, k));
+        }
+    }
+    let mut rows: Vec<_> = latest.into_iter().collect();
+    rows.sort_by_key(|&(name, _)| name);
+    let mut buf = Vec::new();
+    for (name, (t, data, k)) in rows {
+        buf.extend_from_slice(b"{\"t\":");
+        put_seconds(&mut buf, t);
+        buf.extend_from_slice(b",\"name\":");
+        put_str(&mut buf, name);
+        buf.extend_from_slice(b",\"value\":");
+        kinds[k].1.put_or_hex(&mut buf, data);
+        buf.extend_from_slice(b"}\n");
+    }
+    out.write_all(&buf)
+}
+
+struct Summary<'a> {
+    name: &'a str,
+    count: u64,
+    min: f64,
+    max: f64,
+    sum: f64,
+}
+
+fn stats(log: &Log, args: &Args, out: &mut impl Write) -> io::Result<()> {
+    let (mut sums, mut index, mut live) = (Vec::<Summary>::new(), HashMap::new(), IdMap::default());
+    for r in log.records() {
+        if r.entry == 0 {
+            match control(r.data) {
+                Control::Start(id, name, ty, _) if args.filter.wants(name) && let Some(decode) = number(ty) => {
+                    let i = *index.entry(name).or_insert_with(|| {
+                        sums.push(Summary { name, count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0 });
+                        sums.len() - 1
+                    });
+                    live.insert(id, (i, decode));
+                }
+                Control::Start(id, ..) | Control::Finish(id) => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        } else if let Some(&(i, decode)) = live.get(&r.entry)
+            && (args.start..=args.end).contains(&(r.timestamp as f64 / 1e6))
+            && let Some(v) = decode(r.data).filter(|v| v.is_finite())
+        {
+            let s = &mut sums[i];
+            s.count += 1;
+            s.min = s.min.min(v);
+            s.max = s.max.max(v);
+            s.sum += v;
+        }
+    }
+    sums.sort_by_key(|s| s.name);
+    let mut buf = Vec::new();
+    for s in sums.iter().filter(|s| s.count > 0) {
+        buf.extend_from_slice(b"{\"name\":");
+        put_str(&mut buf, s.name);
+        buf.extend_from_slice(b",\"count\":");
+        put_int(&mut buf, s.count);
+        buf.extend_from_slice(b",\"min\":");
+        put_f64(&mut buf, s.min);
+        buf.extend_from_slice(b",\"max\":");
+        put_f64(&mut buf, s.max);
+        buf.extend_from_slice(b",\"mean\":");
+        put_f64(&mut buf, s.sum / s.count as f64);
+        buf.extend_from_slice(b"}\n");
+    }
+    out.write_all(&buf)
+}
+
 const HELP: &str = "Read WPILib .wpilog or CTRE .hoot files as JSON.
 
 Usage: wpilog2json <COMMAND> FILE [OPTIONS]
 
 Commands:
-  info  List entries with type, metadata, count and time range
-  read  Print records as JSON Lines: {t, name, value}
+  info      List entries with type, metadata, count and time range
+  read      Print records as JSON Lines: {t, name, value}
+  snapshot  Print each entry's latest value at a time
+  stats     Print count, min, max and mean of numeric entries
 
 Run 'wpilog2json <COMMAND> --help' for a command's options.
 ";
 
 const INFO_HELP: &str = "List entries with type, metadata, count and time range.
 
-Usage: wpilog2json info FILE
+Usage: wpilog2json info FILE [-e GLOB ...] [-x GLOB ...]
 
 Options:
-  -h, --help  Show this help
+  -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
+  -x, --exclude GLOB  Skip entries matching this glob; repeatable
+  -h, --help          Show this help
 ";
 
 const READ_HELP: &str = "Print records as JSON Lines: {t, name, value}.
 
-Usage: wpilog2json read FILE [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
+Usage: wpilog2json read FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N]
 
 Options:
-  -e, --entry GLOB  Entry name glob (*, ?, [...]); repeatable
-      --start SEC   First timestamp in seconds
-      --end SEC     Last timestamp in seconds
-      --limit N     Stop after N records
-  -h, --help        Show this help
+  -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
+  -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --start SEC     First timestamp in seconds
+      --end SEC       Last timestamp in seconds
+      --every SEC     Per entry, skip records less than SEC after the last one printed
+      --limit N       Stop after N records
+  -h, --help          Show this help
 ";
 
+const SNAPSHOT_HELP: &str = "Print each entry's latest value at a time, as JSON Lines: {t, name, value}.
+
+Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...]
+
+Options:
+      --at SEC        Time in seconds
+  -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
+  -x, --exclude GLOB  Skip entries matching this glob; repeatable
+  -h, --help          Show this help
+";
+
+const STATS_HELP: &str = "Print count, min, max and mean of numeric entries, as JSON Lines.
+
+Usage: wpilog2json stats FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
+
+Options:
+  -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
+  -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --start SEC     First timestamp in seconds
+      --end SEC       Last timestamp in seconds
+  -h, --help          Show this help
+";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cmd {
+    Info,
+    Read,
+    Snapshot,
+    Stats,
+}
+
 struct Args {
-    info: bool,
+    cmd: Cmd,
     file: PathBuf,
-    patterns: Vec<Vec<Tok>>,
+    filter: Filter,
     start: f64,
     end: f64,
+    every: f64,
     limit: u64,
+    at: f64,
 }
 
 fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
     use lexopt::prelude::*;
     let mut p = lexopt::Parser::from_env();
-    let info = match p.next()? {
-        Some(Value(c)) if c == "info" => true,
-        Some(Value(c)) if c == "read" => false,
+    let cmd = match p.next()? {
+        Some(Value(c)) if c == "info" => Cmd::Info,
+        Some(Value(c)) if c == "read" => Cmd::Read,
+        Some(Value(c)) if c == "snapshot" => Cmd::Snapshot,
+        Some(Value(c)) if c == "stats" => Cmd::Stats,
         Some(Value(c)) => return Err(format!("unknown command '{}'", c.display()).into()),
         Some(Short('h') | Long("help")) => return Ok(None),
         Some(arg) => return Err(arg.unexpected()),
         None => return Err("missing command".into()),
     };
-    *help = if info { INFO_HELP } else { READ_HELP };
-    let (mut file, mut patterns, mut start, mut end, mut limit) = (None, Vec::new(), f64::NEG_INFINITY, f64::INFINITY, 0);
+    *help = match cmd {
+        Cmd::Info => INFO_HELP,
+        Cmd::Read => READ_HELP,
+        Cmd::Snapshot => SNAPSHOT_HELP,
+        Cmd::Stats => STATS_HELP,
+    };
+    let windowed = matches!(cmd, Cmd::Read | Cmd::Stats);
+    let (mut file, mut filter, mut at) = (None, Filter::default(), None);
+    let (mut start, mut end, mut every, mut limit) = (f64::NEG_INFINITY, f64::INFINITY, 0.0, 0);
     while let Some(arg) = p.next()? {
         match arg {
             Short('h') | Long("help") => return Ok(None),
-            Short('e') | Long("entry") if !info => patterns.push(compile(&p.value()?.string()?)),
-            Long("start") if !info => start = p.value()?.parse()?,
-            Long("end") if !info => end = p.value()?.parse()?,
-            Long("limit") if !info => limit = p.value()?.parse()?,
+            Short('e') | Long("entry") => filter.include.push(compile(&p.value()?.string()?)),
+            Short('x') | Long("exclude") => filter.exclude.push(compile(&p.value()?.string()?)),
+            Long("start") if windowed => start = p.value()?.parse()?,
+            Long("end") if windowed => end = p.value()?.parse()?,
+            Long("every") if cmd == Cmd::Read => every = p.value()?.parse()?,
+            Long("limit") if cmd == Cmd::Read => limit = p.value()?.parse()?,
+            Long("at") if cmd == Cmd::Snapshot => at = Some(p.value()?.parse()?),
             Value(v) if file.is_none() => file = Some(PathBuf::from(v)),
             _ => return Err(arg.unexpected()),
         }
     }
     let file = file.ok_or("missing FILE")?;
-    Ok(Some(Args { info, file, patterns, start, end, limit }))
+    if cmd == Cmd::Snapshot && at.is_none() {
+        return Err("missing --at".into());
+    }
+    Ok(Some(Args { cmd, file, filter, start, end, every, limit, at: at.unwrap_or_default() }))
 }
 
 enum Error {
@@ -954,9 +1129,11 @@ fn run() -> Result<(), Error> {
         libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);
     }
     let mut out = io::stdout();
-    let result = match args.info {
-        true => info(&log, &shown, &mut out),
-        false => read(&log, &args.patterns, args.start, args.end, args.limit, &mut out),
+    let result = match args.cmd {
+        Cmd::Info => info(&log, &shown, &args.filter, &mut out),
+        Cmd::Read => read(&log, &args, &mut out),
+        Cmd::Snapshot => snapshot(&log, &args.filter, args.at, &mut out),
+        Cmd::Stats => stats(&log, &args, &mut out),
     };
     match result.and_then(|_| out.flush()) {
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
