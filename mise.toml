@@ -1,0 +1,4 @@
+[tools]
+hyperfine = "2.0.0"
+"conda:valgrind" = "3.28.0"
+"aqua:mstange/samply" = "0.13.1"
