@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::mpsc;
 
 use serde_json::Value;
 
@@ -33,7 +34,11 @@ impl Hasher for IdHasher {
 type IdMap<V> = HashMap<u32, V, BuildHasherDefault<IdHasher>>;
 
 fn le(bytes: &[u8]) -> u64 {
-    bytes.iter().rev().fold(0, |acc, &b| acc << 8 | b as u64)
+    match *bytes {
+        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+        [a, b, c, d] => u32::from_le_bytes([a, b, c, d]) as u64,
+        _ => bytes.iter().rev().fold(0, |acc, &b| acc << 8 | b as u64),
+    }
 }
 
 fn clamp(d: &[u8], pos: usize, len: usize) -> &[u8] {
@@ -177,7 +182,7 @@ impl Prim {
 struct Field {
     ty: String,
     prim: Option<Prim>,
-    name: String,
+    key: Vec<u8>,
     count: usize,
     bits: u64,
     enums: HashMap<i64, String>,
@@ -242,10 +247,13 @@ fn parse_decl(decl: &str) -> Result<Option<Field>, ()> {
     } else {
         return Ok(None);
     };
+    let mut key = Vec::new();
+    put_str(&mut key, name);
+    key.push(b':');
     Ok(Some(Field {
         ty: ty.to_string(),
         prim: Prim::parse(ty),
-        name: name.to_string(),
+        key,
         count: count.try_into().unwrap_or(usize::MAX),
         bits,
         enums: parse_enum(body)?,
@@ -323,16 +331,19 @@ fn put_f64(out: &mut Vec<u8>, v: f64) {
     if !v.is_finite() {
         return out.extend_from_slice(b"null");
     }
-    let mut buf = ryu::Buffer::new();
-    let s = buf.format_finite(v).as_bytes();
-    match s.iter().position(|&c| c == b'e') {
-        Some(i) if s[i + 1] != b'-' => {
-            out.extend_from_slice(&s[..=i]);
-            out.push(b'+');
-            out.extend_from_slice(&s[i + 1..]);
-        }
-        _ => out.extend_from_slice(s),
+    out.extend_from_slice(zmij::Buffer::new().format_finite(v).as_bytes());
+}
+
+fn put_seconds(out: &mut Vec<u8>, us: i64) {
+    if !(10..1_000_000_000_000_000).contains(&us) {
+        return put_f64(out, us as f64 / 1e6);
     }
+    put_int(out, us / 1_000_000);
+    let mut buf = itoa::Buffer::new();
+    let frac = &buf.format(us % 1_000_000 + 1_000_000).as_bytes()[1..];
+    let end = frac.iter().rposition(|&c| c != b'0').map_or(1, |i| i + 1);
+    out.push(b'.');
+    out.extend_from_slice(&frac[..end]);
 }
 
 fn put_int(out: &mut Vec<u8>, v: impl itoa::Integer) {
@@ -398,8 +409,8 @@ fn put_json(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-fn put_named(out: &mut Vec<u8>, enums: &HashMap<i64, String>, key: Option<i64>, fallback: impl FnOnce(&mut Vec<u8>)) {
-    match key.and_then(|k| enums.get(&k)) {
+fn put_named(out: &mut Vec<u8>, enums: &HashMap<i64, String>, key: impl FnOnce() -> Option<i64>, fallback: impl FnOnce(&mut Vec<u8>)) {
+    match (!enums.is_empty()).then(key).flatten().and_then(|k| enums.get(&k)) {
         Some(name) => put_str(out, name),
         None => fallback(out),
     }
@@ -412,20 +423,20 @@ fn float_key(v: f64) -> Option<i64> {
 fn put_prim(out: &mut Vec<u8>, prim: Prim, b: &[u8], enums: &HashMap<i64, String>) {
     let raw = le(b);
     match prim {
-        Prim::Bool => put_named(out, enums, Some((b[0] != 0) as i64), |out| put_bool(out, b[0] != 0)),
+        Prim::Bool => put_named(out, enums, || Some((b[0] != 0) as i64), |out| put_bool(out, b[0] != 0)),
         Prim::F32 => {
             let v = f32::from_bits(raw as u32) as f64;
-            put_named(out, enums, float_key(v), |out| put_f64(out, v))
+            put_named(out, enums, || float_key(v), |out| put_f64(out, v))
         }
         Prim::F64 => {
             let v = f64::from_bits(raw);
-            put_named(out, enums, float_key(v), |out| put_f64(out, v))
+            put_named(out, enums, || float_key(v), |out| put_f64(out, v))
         }
-        Prim::U64 => put_named(out, enums, i64::try_from(raw).ok(), |out| put_int(out, raw)),
+        Prim::U64 => put_named(out, enums, || i64::try_from(raw).ok(), |out| put_int(out, raw)),
         _ => {
             let shift = 64 - 8 * b.len() as u32;
             let v = if prim.signed() { ((raw << shift) as i64) >> shift } else { raw as i64 };
-            put_named(out, enums, Some(v), |out| put_int(out, v))
+            put_named(out, enums, || Some(v), |out| put_int(out, v))
         }
     }
 }
@@ -434,18 +445,45 @@ fn shr(v: u64, n: u64) -> u64 {
     v.checked_shr(n.try_into().unwrap_or(u32::MAX)).unwrap_or(0)
 }
 
-fn put_struct(out: &mut Vec<u8>, schemas: &Schemas, fields: &[Field], d: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+struct Node {
+    fields: Rc<Vec<Field>>,
+    subs: Vec<usize>,
+}
+
+fn tree(schemas: &Schemas, root: &str) -> Vec<Option<Node>> {
+    let (mut names, mut index) = (vec![root.to_string()], HashMap::from([(root.to_string(), 0)]));
+    let mut nodes = Vec::new();
+    while nodes.len() < names.len() {
+        let node = schemas.get(&names[nodes.len()]).map(|fields| {
+            let subs = fields
+                .iter()
+                .map(|f| match f.prim {
+                    Some(_) => 0,
+                    None => *index.entry(f.ty.clone()).or_insert_with(|| {
+                        names.push(f.ty.clone());
+                        names.len() - 1
+                    }),
+                })
+                .collect();
+            Node { fields: fields.clone(), subs }
+        });
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
     if depth > MAX_DEPTH {
         return None;
     }
+    let Node { fields, subs } = tree[node].as_ref()?;
     out.push(b'{');
     let mut bucket: Option<(usize, u64, u64)> = None;
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        put_str(out, &f.name);
-        out.push(b':');
+        out.extend_from_slice(&f.key);
         if f.bits > 0 {
             let prim = f.prim?;
             let size = prim.size();
@@ -463,7 +501,7 @@ fn put_struct(out: &mut Vec<u8>, schemas: &Schemas, fields: &[Field], d: &[u8], 
             }
             let negative = prim.signed() && f.bits <= 64 && shr(value, f.bits - 1) != 0;
             let v = value as i128 - if negative { 1i128 << f.bits } else { 0 };
-            put_named(out, &f.enums, i64::try_from(v).ok(), |out| put_int(out, v));
+            put_named(out, &f.enums, || i64::try_from(v).ok(), |out| put_int(out, v));
             continue;
         }
         bucket = None;
@@ -486,11 +524,12 @@ fn put_struct(out: &mut Vec<u8>, schemas: &Schemas, fields: &[Field], d: &[u8], 
                 }
             }
             None => {
-                let sub = schemas.get(&f.ty)?;
+                let sub = subs[i];
+                tree[sub].as_ref()?;
                 if f.count > 0 {
-                    try_list(out, 0..n, |out, _| put_struct(out, schemas, sub, d, pos, depth + 1))?;
+                    try_list(out, 0..n, |out, _| put_struct(out, tree, sub, d, pos, depth + 1))?;
                 } else {
-                    put_struct(out, schemas, sub, d, pos, depth + 1)?;
+                    put_struct(out, tree, sub, d, pos, depth + 1)?;
                 }
             }
         }
@@ -499,11 +538,11 @@ fn put_struct(out: &mut Vec<u8>, schemas: &Schemas, fields: &[Field], d: &[u8], 
     Some(())
 }
 
-fn put_struct_value(out: &mut Vec<u8>, schemas: &Schemas, name: &str, array: bool, d: &[u8]) -> Option<()> {
-    let fields = schemas.get(name)?;
+fn put_struct_value(out: &mut Vec<u8>, tree: &[Option<Node>], array: bool, d: &[u8]) -> Option<()> {
+    let fields = &tree[0].as_ref()?.fields;
     let mut pos = 0;
     if !array {
-        return put_struct(out, schemas, fields, d, &mut pos, 0);
+        return put_struct(out, tree, 0, d, &mut pos, 0);
     }
     out.push(b'[');
     while !fields.is_empty() && pos < d.len() {
@@ -511,7 +550,7 @@ fn put_struct_value(out: &mut Vec<u8>, schemas: &Schemas, name: &str, array: boo
         if before > 0 {
             out.push(b',');
         }
-        put_struct(out, schemas, fields, d, &mut pos, 0)?;
+        put_struct(out, tree, 0, d, &mut pos, 0)?;
         if pos == before {
             return None;
         }
@@ -550,7 +589,7 @@ enum Kind {
     DoubleArray,
     StringArray,
     Json,
-    Struct(Schemas, String, bool),
+    Struct(Vec<Option<Node>>, bool),
     Raw,
 }
 
@@ -569,7 +608,7 @@ impl Kind {
             "string[]" => Kind::StringArray,
             "json" => Kind::Json,
             _ => match ty.strip_prefix("struct:") {
-                Some(s) => Kind::Struct(schemas_for(scopes, name), s.strip_suffix("[]").unwrap_or(s).to_string(), ty.ends_with("[]")),
+                Some(s) => Kind::Struct(tree(&schemas_for(scopes, name), s.strip_suffix("[]").unwrap_or(s)), ty.ends_with("[]")),
                 None => Kind::Raw,
             },
         }
@@ -588,7 +627,7 @@ impl Kind {
             Kind::DoubleArray => put_list(out, array(d)?, |out, b| put_f64(out, f64::from_le_bytes(b))),
             Kind::StringArray => put_list(out, strings(d)?.into_iter(), put_str),
             Kind::Json => put_json(out, &serde_json::from_str(std::str::from_utf8(d).ok()?).ok()?),
-            Kind::Struct(schemas, name, array) => put_struct_value(out, schemas, name, *array, d)?,
+            Kind::Struct(tree, array) => put_struct_value(out, tree, *array, d)?,
             Kind::Raw => put_hex(out, d),
         }
         Some(())
@@ -668,10 +707,32 @@ fn glob(toks: &[Tok], name: &str) -> bool {
     toks[p..].iter().all(|t| matches!(t, Tok::Star))
 }
 
-fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out: &mut impl Write) -> io::Result<()> {
+fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out: &mut (impl Write + Send)) -> io::Result<()> {
+    let (full, full_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (empty, empty_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            for mut buf in full_rx {
+                out.write_all(&buf)?;
+                buf.clear();
+                let _ = empty.send(buf);
+            }
+            io::Result::Ok(())
+        });
+        format_records(log, patterns, start, end, limit, |buf| {
+            let next = empty_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 21));
+            full.send(std::mem::replace(buf, next)).is_ok()
+        });
+        drop(full);
+        writer.join().unwrap()
+    })
+}
+
+fn format_records(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, mut flush: impl FnMut(&mut Vec<u8>) -> bool) {
     let scopes = struct_schemas(log);
     let mut live: IdMap<(Vec<u8>, Kind)> = IdMap::default();
-    let (mut buf, mut count) = (Vec::with_capacity(1 << 17), 0);
+    let (mut buf, mut count) = (Vec::with_capacity(1 << 21), 0);
+    let (mut stamp_ts, mut stamp, mut inside) = (None, Vec::new(), false);
     for r in log.records() {
         if r.entry == 0 {
             match control(r.data) {
@@ -691,10 +752,16 @@ fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out:
                 _ => {}
             }
         } else if let Some((head, kind)) = live.get(&r.entry) {
-            let t = r.timestamp as f64 / 1e6;
-            if start <= t && t <= end {
-                buf.extend_from_slice(b"{\"t\":");
-                put_f64(&mut buf, t);
+            if stamp_ts != Some(r.timestamp) {
+                let t = r.timestamp as f64 / 1e6;
+                inside = start <= t && t <= end;
+                stamp.clear();
+                stamp.extend_from_slice(b"{\"t\":");
+                put_seconds(&mut stamp, r.timestamp);
+                stamp_ts = Some(r.timestamp);
+            }
+            if inside {
+                buf.extend_from_slice(&stamp);
                 buf.extend_from_slice(head);
                 let mark = buf.len();
                 if kind.put(&mut buf, r.data).is_none() {
@@ -702,9 +769,8 @@ fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out:
                     put_hex(&mut buf, r.data);
                 }
                 buf.extend_from_slice(b"}\n");
-                if buf.len() >= 1 << 16 {
-                    out.write_all(&buf)?;
-                    buf.clear();
+                if buf.len() >= 1 << 20 && !flush(&mut buf) {
+                    return;
                 }
                 count += 1;
                 if count == limit {
@@ -713,7 +779,7 @@ fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out:
             }
         }
     }
-    out.write_all(&buf)
+    flush(&mut buf);
 }
 
 struct Stat<'a> {
@@ -887,7 +953,7 @@ fn run() -> Result<(), Error> {
     unsafe {
         libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);
     }
-    let mut out = io::stdout().lock();
+    let mut out = io::stdout();
     let result = match args.info {
         true => info(&log, &shown, &mut out),
         false => read(&log, &args.patterns, args.start, args.end, args.limit, &mut out),
