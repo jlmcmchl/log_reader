@@ -6,10 +6,10 @@ A small command-line tool that reads WPILib `.wpilog` files, and CTRE `.hoot` fi
 
 Download the binary for your OS from the [Releases](../../releases) page. It is a single file with nothing else to install.
 
-Or run it from source with [uv](https://docs.astral.sh/uv/):
+Or build it from source with [Rust](https://rustup.rs/):
 
 ```sh
-uvx --from git+https://github.com/tervay/wpilog2json wpilog2json --help
+cargo install --git https://github.com/tervay/wpilog2json
 ```
 
 On macOS, a downloaded binary may be blocked the first time it runs. To unblock it, run `xattr -d com.apple.quarantine wpilog2json-macos-*`.
@@ -66,17 +66,13 @@ Values that JSON can't represent (NaN and ±Infinity) are printed as `null`. Err
 
 ## Hoot files
 
-When you pass a `.hoot` file, `wpilog2json` converts it to wpilog with CTRE's [owlet](https://docs.ctr-electronics.com/cli-tools.html), then reads the result. The tool picks the owlet version that matches the log and downloads it from CTRE the first time you need it. The download goes into the same folder as the `wpilog2json` executable, as `owlet-<version>-C<compliancy>`, and later runs reuse it. To get a newer owlet, delete that file. Owlet is CTRE software, covered by [CTRE's license](https://raw.githubusercontent.com/CrossTheRoadElec/Phoenix-Releases/refs/heads/master/CTRE_LICENSE.txt).
+When you pass a `.hoot` file, `wpilog2json` converts it to wpilog with CTRE's [owlet](https://docs.ctr-electronics.com/cli-tools.html), then reads the result. The tool picks the owlet version that matches the log and downloads it from CTRE the first time you need it. The download goes into the same folder as the `wpilog2json` executable (`~/.cargo/bin` if you used `cargo install`), as `owlet-<version>-C<compliancy>`, and later runs reuse it. To get a newer owlet, delete that file. Owlet's progress output goes to stderr. Owlet is CTRE software, covered by [CTRE's license](https://raw.githubusercontent.com/CrossTheRoadElec/Phoenix-Releases/refs/heads/master/CTRE_LICENSE.txt).
 
 ## Development
 
 ```sh
-uv run pytest
-uv run pyinstaller --onefile --name wpilog2json --collect-binaries native.wpiutil wpilog2json.py
+cargo test
+cargo build --release
 ```
 
-Push a tag such as `v0.2.0` to build binaries for Linux (x86_64 and arm64), Windows, and macOS (arm64 and x86_64) and attach them to a GitHub release.
-
-### Upgrading WPILib
-
-Change the `robotpy-wpiutil==` version in `pyproject.toml`, then run `uv run pytest` and tag a release. No other file depends on the WPILib version.
+The binary is `target/release/wpilog2json`. Push a tag such as `v0.4.0` to build binaries for Linux (x86_64 and arm64), Windows, and macOS (arm64 and x86_64) and attach them to a GitHub release.

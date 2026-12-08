@@ -22,10 +22,12 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv run pytest -q
-      - run: uv run pyinstaller --onefile --name wpilog2json --collect-binaries native.wpiutil wpilog2json.py
-      - run: mv dist/wpilog2json* dist/${{ matrix.name }}
+      - run: rustup update --no-self-update stable
+      - run: rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: mkdir dist
+      - run: cp target/release/wpilog2json${{ runner.os == 'Windows' && '.exe' || '' }} dist/${{ matrix.name }}
       - run: dist/${{ matrix.name }} --help
       - uses: actions/upload-artifact@v4
         with:

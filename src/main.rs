@@ -1,0 +1,914 @@
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+
+use serde_json::Value;
+
+mod hoot;
+
+const SCHEMA_PREFIX: &str = "/.schema/struct:";
+const HEX: &[u8; 16] = b"0123456789abcdef";
+const MAX_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+
+    fn write_u32(&mut self, id: u32) {
+        self.0 = (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type IdMap<V> = HashMap<u32, V, BuildHasherDefault<IdHasher>>;
+
+fn le(bytes: &[u8]) -> u64 {
+    bytes.iter().rev().fold(0, |acc, &b| acc << 8 | b as u64)
+}
+
+fn clamp(d: &[u8], pos: usize, len: usize) -> &[u8] {
+    &d[pos.min(d.len())..pos.saturating_add(len).min(d.len())]
+}
+
+struct Record<'a> {
+    entry: u32,
+    timestamp: i64,
+    data: &'a [u8],
+}
+
+struct Records<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for Records<'a> {
+    type Item = Record<'a>;
+
+    fn next(&mut self) -> Option<Record<'a>> {
+        let buf = self.buf.get(self.pos..)?;
+        if buf.len() < 4 {
+            return None;
+        }
+        let h = buf[0] as usize;
+        let (e, s, t) = ((h & 3) + 1, (h >> 2 & 3) + 1, (h >> 4 & 7) + 1);
+        let header = 1 + e + s + t;
+        if buf.len() < header {
+            return None;
+        }
+        let size = le(&buf[1 + e..1 + e + s]) as usize;
+        let data = buf[header..].get(..size)?;
+        self.pos += header + size;
+        Some(Record { entry: le(&buf[1..1 + e]) as u32, timestamp: le(&buf[1 + e + s..header]) as i64, data })
+    }
+}
+
+struct Log {
+    buf: memmap2::Mmap,
+}
+
+impl Log {
+    fn open(path: &Path) -> Option<Log> {
+        let buf = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()?;
+        let valid = buf.len() >= 12 && &buf[..6] == b"WPILOG" && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
+        valid.then_some(Log { buf })
+    }
+
+    fn header_len(&self) -> usize {
+        le(&self.buf[8..12]) as usize
+    }
+
+    fn extra_header(&self) -> String {
+        String::from_utf8_lossy(self.buf[12..].get(..self.header_len()).unwrap_or_default()).into_owned()
+    }
+
+    fn records(&self) -> Records<'_> {
+        let start = 12 + self.header_len();
+        Records { buf: &self.buf, pos: if start > self.buf.len() { usize::MAX } else { start } }
+    }
+}
+
+enum Control<'a> {
+    Start(u32, &'a str, &'a str, &'a str),
+    Finish(u32),
+    Metadata(u32, &'a str),
+    Other,
+}
+
+fn read_str<'a>(buf: &mut &'a [u8]) -> Option<&'a str> {
+    let len = le(buf.get(..4)?) as usize;
+    let s = buf.get(4..4 + len)?;
+    *buf = &buf[4 + len..];
+    std::str::from_utf8(s).ok()
+}
+
+fn control(d: &[u8]) -> Control<'_> {
+    let id = || le(&d[1..5]) as u32;
+    let mut rest = d.get(5..).unwrap_or_default();
+    match (d.first(), d.len()) {
+        (Some(0), 17..) => match (read_str(&mut rest), read_str(&mut rest), read_str(&mut rest)) {
+            (Some(name), Some(ty), Some(meta)) => Control::Start(id(), name, ty, meta),
+            _ => Control::Other,
+        },
+        (Some(1), 5) => Control::Finish(id()),
+        (Some(2), 9..) => read_str(&mut rest).map_or(Control::Other, |meta| Control::Metadata(id(), meta)),
+        _ => Control::Other,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prim {
+    Bool,
+    Char,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+}
+
+impl Prim {
+    fn parse(ty: &str) -> Option<Prim> {
+        Some(match ty {
+            "bool" => Prim::Bool,
+            "char" => Prim::Char,
+            "int8" => Prim::I8,
+            "uint8" => Prim::U8,
+            "int16" => Prim::I16,
+            "uint16" => Prim::U16,
+            "int32" => Prim::I32,
+            "uint32" => Prim::U32,
+            "int64" => Prim::I64,
+            "uint64" => Prim::U64,
+            "float" | "float32" => Prim::F32,
+            "double" | "float64" => Prim::F64,
+            _ => return None,
+        })
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Prim::Bool | Prim::Char | Prim::I8 | Prim::U8 => 1,
+            Prim::I16 | Prim::U16 => 2,
+            Prim::I32 | Prim::U32 | Prim::F32 => 4,
+            Prim::I64 | Prim::U64 | Prim::F64 => 8,
+        }
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Prim::Char | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 | Prim::F32 | Prim::F64)
+    }
+}
+
+struct Field {
+    ty: String,
+    prim: Option<Prim>,
+    name: String,
+    count: usize,
+    bits: u64,
+    enums: HashMap<i64, String>,
+}
+
+type Schemas = HashMap<String, Rc<Vec<Field>>>;
+
+fn split_word(s: &str) -> (&str, &str) {
+    s.split_at(s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len()))
+}
+
+fn split_digits(s: &str) -> (&str, &str) {
+    s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()))
+}
+
+fn saturating(digits: &str) -> u64 {
+    digits.parse().unwrap_or(u64::MAX)
+}
+
+fn parse_enum(body: &str) -> Result<HashMap<i64, String>, ()> {
+    let mut enums = HashMap::new();
+    for pair in body.split(',').filter(|p| !p.trim().is_empty()) {
+        let [k, v] = pair.split('=').collect::<Vec<_>>()[..] else { return Err(()) };
+        enums.insert(v.trim().parse().map_err(|_| ())?, k.trim().to_string());
+    }
+    Ok(enums)
+}
+
+fn parse_decl(decl: &str) -> Result<Option<Field>, ()> {
+    let s = decl.trim();
+    let braced = s.strip_prefix("enum").map(str::trim_start).filter(|r| r.starts_with('{'));
+    let (body, s) = match braced.or(s.starts_with('{').then_some(s)) {
+        Some(r) => match r[1..].split_once('}') {
+            Some((body, rest)) => (body, rest.trim_start()),
+            None => return Ok(None),
+        },
+        None => ("", s),
+    };
+    let (ty, s) = split_word(s);
+    let name_start = s.trim_start();
+    if ty.is_empty() || name_start.len() == s.len() {
+        return Ok(None);
+    }
+    let (name, s) = split_word(name_start);
+    let s = s.trim_start();
+    let (count, bits) = if name.is_empty() {
+        return Ok(None);
+    } else if s.is_empty() {
+        (0, 0)
+    } else if let Some(r) = s.strip_prefix('[') {
+        let (digits, r) = split_digits(r.trim_start());
+        if digits.is_empty() || r.trim_start() != "]" {
+            return Ok(None);
+        }
+        (saturating(digits), 0)
+    } else if let Some(r) = s.strip_prefix(':') {
+        let (digits, r) = split_digits(r.trim_start());
+        if digits.is_empty() || !r.is_empty() {
+            return Ok(None);
+        }
+        (0, saturating(digits))
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Field {
+        ty: ty.to_string(),
+        prim: Prim::parse(ty),
+        name: name.to_string(),
+        count: count.try_into().unwrap_or(usize::MAX),
+        bits,
+        enums: parse_enum(body)?,
+    }))
+}
+
+fn parse_schema(text: &str) -> Option<Vec<Field>> {
+    text.split(';').filter_map(|d| parse_decl(d).transpose()).collect::<Result<_, _>>().ok()
+}
+
+fn struct_schemas(log: &Log) -> Vec<(String, Schemas)> {
+    let (mut ids, mut scopes) = (IdMap::default(), Vec::<(String, Schemas)>::new());
+    for r in log.records() {
+        if r.entry == 0 {
+            match control(r.data) {
+                Control::Start(id, name, _, _) => {
+                    if let Some(i) = name.find(SCHEMA_PREFIX) {
+                        ids.insert(id, (&name[..i], &name[i + SCHEMA_PREFIX.len()..]));
+                    }
+                }
+                Control::Finish(id) => {
+                    ids.remove(&id);
+                }
+                _ => {}
+            }
+        } else if let Some(&(prefix, name)) = ids.get(&r.entry) {
+            let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else { continue };
+            let i = scopes.iter().position(|(p, _)| p == prefix).unwrap_or_else(|| {
+                scopes.push((prefix.to_string(), Schemas::new()));
+                scopes.len() - 1
+            });
+            scopes[i].1.insert(name.to_string(), Rc::new(fields));
+        }
+    }
+    scopes
+}
+
+fn schemas_for(scopes: &[(String, Schemas)], name: &str) -> Schemas {
+    let mut merged: Schemas = scopes.iter().rev().flat_map(|(_, s)| s.iter().map(|(k, v)| (k.clone(), v.clone()))).collect();
+    if let Some((_, own)) = scopes.iter().filter(|(p, _)| name.starts_with(p.as_str())).max_by_key(|(p, _)| p.len()) {
+        merged.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    merged
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let short: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            0..0x20 => b"",
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        if short.is_empty() {
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+        } else {
+            out.extend_from_slice(short);
+        }
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+}
+
+fn put_f64(out: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        return out.extend_from_slice(b"null");
+    }
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format_finite(v).as_bytes();
+    match s.iter().position(|&c| c == b'e') {
+        Some(i) if s[i + 1] != b'-' => {
+            out.extend_from_slice(&s[..=i]);
+            out.push(b'+');
+            out.extend_from_slice(&s[i + 1..]);
+        }
+        _ => out.extend_from_slice(s),
+    }
+}
+
+fn put_int(out: &mut Vec<u8>, v: impl itoa::Integer) {
+    out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
+}
+
+fn put_bool(out: &mut Vec<u8>, v: bool) {
+    out.extend_from_slice(if v { b"true" } else { b"false" });
+}
+
+fn put_hex(out: &mut Vec<u8>, d: &[u8]) {
+    out.push(b'"');
+    for &b in d {
+        out.extend_from_slice(&[HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+    }
+    out.push(b'"');
+}
+
+fn try_list<T>(out: &mut Vec<u8>, items: impl Iterator<Item = T>, mut put: impl FnMut(&mut Vec<u8>, T) -> Option<()>) -> Option<()> {
+    out.push(b'[');
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        put(out, item)?;
+    }
+    out.push(b']');
+    Some(())
+}
+
+fn put_list<T>(out: &mut Vec<u8>, items: impl Iterator<Item = T>, mut put: impl FnMut(&mut Vec<u8>, T)) {
+    try_list(out, items, |out, item| {
+        put(out, item);
+        Some(())
+    });
+}
+
+fn put_json(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => put_bool(out, *b),
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => put_int(out, i),
+            (_, Some(u)) => put_int(out, u),
+            _ => put_f64(out, n.as_f64().unwrap_or(f64::NAN)),
+        },
+        Value::String(s) => put_str(out, s),
+        Value::Array(a) => {
+            put_list(out, a.iter(), put_json);
+        }
+        Value::Object(o) => {
+            out.push(b'{');
+            for (i, (k, v)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                put_str(out, k);
+                out.push(b':');
+                put_json(out, v);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+fn put_named(out: &mut Vec<u8>, enums: &HashMap<i64, String>, key: Option<i64>, fallback: impl FnOnce(&mut Vec<u8>)) {
+    match key.and_then(|k| enums.get(&k)) {
+        Some(name) => put_str(out, name),
+        None => fallback(out),
+    }
+}
+
+fn float_key(v: f64) -> Option<i64> {
+    (v.fract() == 0.0 && (-9.223372036854776e18..9.223372036854776e18).contains(&v)).then_some(v as i64)
+}
+
+fn put_prim(out: &mut Vec<u8>, prim: Prim, b: &[u8], enums: &HashMap<i64, String>) {
+    let raw = le(b);
+    match prim {
+        Prim::Bool => put_named(out, enums, Some((b[0] != 0) as i64), |out| put_bool(out, b[0] != 0)),
+        Prim::F32 => {
+            let v = f32::from_bits(raw as u32) as f64;
+            put_named(out, enums, float_key(v), |out| put_f64(out, v))
+        }
+        Prim::F64 => {
+            let v = f64::from_bits(raw);
+            put_named(out, enums, float_key(v), |out| put_f64(out, v))
+        }
+        Prim::U64 => put_named(out, enums, i64::try_from(raw).ok(), |out| put_int(out, raw)),
+        _ => {
+            let shift = 64 - 8 * b.len() as u32;
+            let v = if prim.signed() { ((raw << shift) as i64) >> shift } else { raw as i64 };
+            put_named(out, enums, Some(v), |out| put_int(out, v))
+        }
+    }
+}
+
+fn shr(v: u64, n: u64) -> u64 {
+    v.checked_shr(n.try_into().unwrap_or(u32::MAX)).unwrap_or(0)
+}
+
+fn put_struct(out: &mut Vec<u8>, schemas: &Schemas, fields: &[Field], d: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    out.push(b'{');
+    let mut bucket: Option<(usize, u64, u64)> = None;
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        put_str(out, &f.name);
+        out.push(b':');
+        if f.bits > 0 {
+            let prim = f.prim?;
+            let size = prim.size();
+            let fits = |&(s, _, used): &(usize, u64, u64)| used.saturating_add(f.bits) <= s as u64 * 8 && (prim == Prim::Bool || s == size);
+            if !bucket.as_ref().is_some_and(fits) {
+                bucket = Some((size, le(clamp(d, *pos, size)), 0));
+                *pos = pos.saturating_add(size);
+            }
+            let (_, word, used) = bucket.as_mut()?;
+            let value = shr(*word, *used) & if f.bits >= 64 { u64::MAX } else { (1 << f.bits) - 1 };
+            *used = used.saturating_add(f.bits);
+            if prim == Prim::Bool {
+                put_bool(out, value != 0);
+                continue;
+            }
+            let negative = prim.signed() && f.bits <= 64 && shr(value, f.bits - 1) != 0;
+            let v = value as i128 - if negative { 1i128 << f.bits } else { 0 };
+            put_named(out, &f.enums, i64::try_from(v).ok(), |out| put_int(out, v));
+            continue;
+        }
+        bucket = None;
+        let n = f.count.max(1);
+        match f.prim {
+            Some(Prim::Char) => {
+                let s = clamp(d, *pos, n);
+                let end = s.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                put_str(out, &String::from_utf8_lossy(&s[..end]));
+                *pos = pos.saturating_add(n);
+            }
+            Some(prim) => {
+                let size = prim.size();
+                let bytes = d.get(*pos..pos.checked_add(n.checked_mul(size)?)?)?;
+                *pos += bytes.len();
+                if f.count > 0 {
+                    put_list(out, bytes.chunks_exact(size), |out, b| put_prim(out, prim, b, &f.enums));
+                } else {
+                    put_prim(out, prim, bytes, &f.enums);
+                }
+            }
+            None => {
+                let sub = schemas.get(&f.ty)?;
+                if f.count > 0 {
+                    try_list(out, 0..n, |out, _| put_struct(out, schemas, sub, d, pos, depth + 1))?;
+                } else {
+                    put_struct(out, schemas, sub, d, pos, depth + 1)?;
+                }
+            }
+        }
+    }
+    out.push(b'}');
+    Some(())
+}
+
+fn put_struct_value(out: &mut Vec<u8>, schemas: &Schemas, name: &str, array: bool, d: &[u8]) -> Option<()> {
+    let fields = schemas.get(name)?;
+    let mut pos = 0;
+    if !array {
+        return put_struct(out, schemas, fields, d, &mut pos, 0);
+    }
+    out.push(b'[');
+    while !fields.is_empty() && pos < d.len() {
+        let before = pos;
+        if before > 0 {
+            out.push(b',');
+        }
+        put_struct(out, schemas, fields, d, &mut pos, 0)?;
+        if pos == before {
+            return None;
+        }
+    }
+    out.push(b']');
+    Some(())
+}
+
+fn scalar<const N: usize>(d: &[u8]) -> Option<[u8; N]> {
+    d.try_into().ok()
+}
+
+fn array<const N: usize>(d: &[u8]) -> Option<impl Iterator<Item = [u8; N]> + '_> {
+    d.len().is_multiple_of(N).then(|| d.as_chunks::<N>().0.iter().copied())
+}
+
+fn strings(d: &[u8]) -> Option<Vec<&str>> {
+    let mut rest = d.get(4..)?;
+    let n = le(&d[..4]) as usize;
+    if n > rest.len() / 4 {
+        return None;
+    }
+    let items = (0..n).map(|_| read_str(&mut rest)).collect::<Option<Vec<_>>>()?;
+    rest.is_empty().then_some(items)
+}
+
+enum Kind {
+    Boolean,
+    Integer,
+    Float,
+    Double,
+    Str,
+    BooleanArray,
+    IntegerArray,
+    FloatArray,
+    DoubleArray,
+    StringArray,
+    Json,
+    Struct(Schemas, String, bool),
+    Raw,
+}
+
+impl Kind {
+    fn new(ty: &str, name: &str, scopes: &[(String, Schemas)]) -> Kind {
+        match ty {
+            "boolean" => Kind::Boolean,
+            "int64" => Kind::Integer,
+            "float" => Kind::Float,
+            "double" => Kind::Double,
+            "string" => Kind::Str,
+            "boolean[]" => Kind::BooleanArray,
+            "int64[]" => Kind::IntegerArray,
+            "float[]" => Kind::FloatArray,
+            "double[]" => Kind::DoubleArray,
+            "string[]" => Kind::StringArray,
+            "json" => Kind::Json,
+            _ => match ty.strip_prefix("struct:") {
+                Some(s) => Kind::Struct(schemas_for(scopes, name), s.strip_suffix("[]").unwrap_or(s).to_string(), ty.ends_with("[]")),
+                None => Kind::Raw,
+            },
+        }
+    }
+
+    fn put(&self, out: &mut Vec<u8>, d: &[u8]) -> Option<()> {
+        match self {
+            Kind::Boolean => put_bool(out, scalar::<1>(d)?[0] != 0),
+            Kind::Integer => put_int(out, i64::from_le_bytes(scalar(d)?)),
+            Kind::Float => put_f64(out, f32::from_le_bytes(scalar(d)?) as f64),
+            Kind::Double => put_f64(out, f64::from_le_bytes(scalar(d)?)),
+            Kind::Str => put_str(out, std::str::from_utf8(d).ok()?),
+            Kind::BooleanArray => put_list(out, d.iter(), |out, &b| put_bool(out, b != 0)),
+            Kind::IntegerArray => put_list(out, array(d)?, |out, b| put_int(out, i64::from_le_bytes(b))),
+            Kind::FloatArray => put_list(out, array(d)?, |out, b| put_f64(out, f32::from_le_bytes(b) as f64)),
+            Kind::DoubleArray => put_list(out, array(d)?, |out, b| put_f64(out, f64::from_le_bytes(b))),
+            Kind::StringArray => put_list(out, strings(d)?.into_iter(), put_str),
+            Kind::Json => put_json(out, &serde_json::from_str(std::str::from_utf8(d).ok()?).ok()?),
+            Kind::Struct(schemas, name, array) => put_struct_value(out, schemas, name, *array, d)?,
+            Kind::Raw => put_hex(out, d),
+        }
+        Some(())
+    }
+}
+
+enum Tok {
+    Lit(char),
+    Any,
+    Star,
+    Set(bool, Vec<(char, char)>),
+}
+
+fn compile(pattern: &str) -> Vec<Tok> {
+    let c: Vec<char> = pattern.chars().collect();
+    let (mut toks, mut i) = (Vec::new(), 0);
+    while i < c.len() {
+        i += 1;
+        toks.push(match c[i - 1] {
+            '*' => Tok::Star,
+            '?' => Tok::Any,
+            '[' => {
+                let mut j = i + (c.get(i) == Some(&'!')) as usize;
+                j += (c.get(j) == Some(&']')) as usize;
+                while j < c.len() && c[j] != ']' {
+                    j += 1;
+                }
+                if j >= c.len() {
+                    Tok::Lit('[')
+                } else {
+                    let negate = c[i] == '!';
+                    let body = &c[i + negate as usize..j];
+                    let (mut ranges, mut k) = (Vec::new(), 0);
+                    while k < body.len() {
+                        let range = k + 2 < body.len() && body[k + 1] == '-';
+                        ranges.push((body[k], body[if range { k + 2 } else { k }]));
+                        k += if range { 3 } else { 1 };
+                    }
+                    i = j + 1;
+                    Tok::Set(negate, ranges)
+                }
+            }
+            ch => Tok::Lit(ch),
+        });
+    }
+    toks
+}
+
+fn matches_one(tok: &Tok, ch: char) -> bool {
+    match tok {
+        Tok::Lit(c) => *c == ch,
+        Tok::Any => true,
+        Tok::Set(negate, ranges) => ranges.iter().any(|&(a, b)| a <= ch && ch <= b) != *negate,
+        Tok::Star => false,
+    }
+}
+
+fn glob(toks: &[Tok], name: &str) -> bool {
+    let s: Vec<char> = name.chars().collect();
+    let (mut p, mut i, mut star, mut mark) = (0, 0, None, 0);
+    while i < s.len() {
+        if matches!(toks.get(p), Some(Tok::Star)) {
+            star = Some(p);
+            mark = i;
+            p += 1;
+        } else if toks.get(p).is_some_and(|t| matches_one(t, s[i])) {
+            p += 1;
+            i += 1;
+        } else if let Some(sp) = star {
+            p = sp + 1;
+            mark += 1;
+            i = mark;
+        } else {
+            return false;
+        }
+    }
+    toks[p..].iter().all(|t| matches!(t, Tok::Star))
+}
+
+fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out: &mut impl Write) -> io::Result<()> {
+    let scopes = struct_schemas(log);
+    let mut live: IdMap<(Vec<u8>, Kind)> = IdMap::default();
+    let (mut buf, mut count) = (Vec::with_capacity(1 << 17), 0);
+    for r in log.records() {
+        if r.entry == 0 {
+            match control(r.data) {
+                Control::Start(id, name, ty, _) => {
+                    if !name.contains("/.schema/") && (patterns.is_empty() || patterns.iter().any(|p| glob(p, name))) {
+                        let mut head = b",\"name\":".to_vec();
+                        put_str(&mut head, name);
+                        head.extend_from_slice(b",\"value\":");
+                        live.insert(id, (head, Kind::new(ty, name, &scopes)));
+                    } else {
+                        live.remove(&id);
+                    }
+                }
+                Control::Finish(id) => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        } else if let Some((head, kind)) = live.get(&r.entry) {
+            let t = r.timestamp as f64 / 1e6;
+            if start <= t && t <= end {
+                buf.extend_from_slice(b"{\"t\":");
+                put_f64(&mut buf, t);
+                buf.extend_from_slice(head);
+                let mark = buf.len();
+                if kind.put(&mut buf, r.data).is_none() {
+                    buf.truncate(mark);
+                    put_hex(&mut buf, r.data);
+                }
+                buf.extend_from_slice(b"}\n");
+                if buf.len() >= 1 << 16 {
+                    out.write_all(&buf)?;
+                    buf.clear();
+                }
+                count += 1;
+                if count == limit {
+                    break;
+                }
+            }
+        }
+    }
+    out.write_all(&buf)
+}
+
+struct Stat<'a> {
+    name: &'a str,
+    ty: &'a str,
+    meta: &'a str,
+    count: u64,
+    first: i64,
+    last: i64,
+}
+
+fn info(log: &Log, file: &str, out: &mut impl Write) -> io::Result<()> {
+    let (mut stats, mut index, mut live) = (Vec::<Stat>::new(), HashMap::new(), IdMap::default());
+    for r in log.records() {
+        if r.entry == 0 {
+            match control(r.data) {
+                Control::Start(id, name, ty, meta) if !name.contains("/.schema/") => {
+                    let i = *index.entry(name).or_insert_with(|| {
+                        stats.push(Stat { name, ty, meta, count: 0, first: i64::MAX, last: i64::MIN });
+                        stats.len() - 1
+                    });
+                    if stats[i].count == 0 {
+                        (stats[i].ty, stats[i].meta) = (ty, meta);
+                    }
+                    live.insert(id, i);
+                }
+                Control::Metadata(id, meta) => {
+                    if let Some(&i) = live.get(&id).filter(|&&i| stats[i].count == 0) {
+                        stats[i].meta = meta;
+                    }
+                }
+                Control::Finish(id) => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        } else if let Some(&i) = live.get(&r.entry) {
+            let s = &mut stats[i];
+            s.count += 1;
+            s.first = s.first.min(r.timestamp);
+            s.last = s.last.max(r.timestamp);
+        }
+    }
+    let mut entries: Vec<&Stat> = stats.iter().filter(|s| s.count > 0).collect();
+    entries.sort_by_key(|s| s.name);
+    let seconds = |t: Option<i64>, out: &mut Vec<u8>| match t {
+        Some(t) => put_f64(out, t as f64 / 1e6),
+        None => out.extend_from_slice(b"null"),
+    };
+    let mut buf = b"{\"file\":".to_vec();
+    put_str(&mut buf, file);
+    buf.extend_from_slice(b",\"extraHeader\":");
+    put_str(&mut buf, &log.extra_header());
+    buf.extend_from_slice(b",\"start\":");
+    seconds(entries.iter().map(|s| s.first).min(), &mut buf);
+    buf.extend_from_slice(b",\"end\":");
+    seconds(entries.iter().map(|s| s.last).max(), &mut buf);
+    buf.extend_from_slice(b",\"entries\":");
+    put_list(&mut buf, entries.iter(), |out, s| {
+        out.extend_from_slice(b"{\"name\":");
+        put_str(out, s.name);
+        out.extend_from_slice(b",\"type\":");
+        put_str(out, s.ty);
+        out.extend_from_slice(b",\"metadata\":");
+        match serde_json::from_str(s.meta) {
+            Ok(Value::Object(o)) => put_json(out, &Value::Object(o)),
+            _ => put_str(out, s.meta),
+        }
+        out.extend_from_slice(b",\"count\":");
+        put_int(out, s.count);
+        out.extend_from_slice(b",\"first\":");
+        seconds(Some(s.first), out);
+        out.extend_from_slice(b",\"last\":");
+        seconds(Some(s.last), out);
+        out.push(b'}');
+    });
+    buf.extend_from_slice(b"}\n");
+    out.write_all(&buf)
+}
+
+const HELP: &str = "Read WPILib .wpilog or CTRE .hoot files as JSON.
+
+Usage: wpilog2json <COMMAND> FILE [OPTIONS]
+
+Commands:
+  info  List entries with type, metadata, count and time range
+  read  Print records as JSON Lines: {t, name, value}
+
+Run 'wpilog2json <COMMAND> --help' for a command's options.
+";
+
+const INFO_HELP: &str = "List entries with type, metadata, count and time range.
+
+Usage: wpilog2json info FILE
+
+Options:
+  -h, --help  Show this help
+";
+
+const READ_HELP: &str = "Print records as JSON Lines: {t, name, value}.
+
+Usage: wpilog2json read FILE [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
+
+Options:
+  -e, --entry GLOB  Entry name glob (*, ?, [...]); repeatable
+      --start SEC   First timestamp in seconds
+      --end SEC     Last timestamp in seconds
+      --limit N     Stop after N records
+  -h, --help        Show this help
+";
+
+struct Args {
+    info: bool,
+    file: PathBuf,
+    patterns: Vec<Vec<Tok>>,
+    start: f64,
+    end: f64,
+    limit: u64,
+}
+
+fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
+    use lexopt::prelude::*;
+    let mut p = lexopt::Parser::from_env();
+    let info = match p.next()? {
+        Some(Value(c)) if c == "info" => true,
+        Some(Value(c)) if c == "read" => false,
+        Some(Value(c)) => return Err(format!("unknown command '{}'", c.display()).into()),
+        Some(Short('h') | Long("help")) => return Ok(None),
+        Some(arg) => return Err(arg.unexpected()),
+        None => return Err("missing command".into()),
+    };
+    *help = if info { INFO_HELP } else { READ_HELP };
+    let (mut file, mut patterns, mut start, mut end, mut limit) = (None, Vec::new(), f64::NEG_INFINITY, f64::INFINITY, 0);
+    while let Some(arg) = p.next()? {
+        match arg {
+            Short('h') | Long("help") => return Ok(None),
+            Short('e') | Long("entry") if !info => patterns.push(compile(&p.value()?.string()?)),
+            Long("start") if !info => start = p.value()?.parse()?,
+            Long("end") if !info => end = p.value()?.parse()?,
+            Long("limit") if !info => limit = p.value()?.parse()?,
+            Value(v) if file.is_none() => file = Some(PathBuf::from(v)),
+            _ => return Err(arg.unexpected()),
+        }
+    }
+    let file = file.ok_or("missing FILE")?;
+    Ok(Some(Args { info, file, patterns, start, end, limit }))
+}
+
+enum Error {
+    Usage(&'static str, String),
+    Fatal(String),
+}
+
+fn run() -> Result<(), Error> {
+    let mut help = HELP;
+    let Some(args) = parse(&mut help).map_err(|e| Error::Usage(help, e.to_string()))? else {
+        let _ = io::stdout().write_all(help.as_bytes());
+        return Ok(());
+    };
+    let shown = args.file.display().to_string();
+    if !args.file.is_file() {
+        return Err(Error::Fatal(format!("{shown} not found")));
+    }
+    let converted = match args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot")) {
+        true => Some(hoot::to_wpilog(&args.file).map_err(Error::Fatal)?),
+        false => None,
+    };
+    let path = converted.as_ref().map_or(args.file.as_path(), |t| &t.0);
+    let log = Log::open(path).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);
+    }
+    let mut out = io::stdout().lock();
+    let result = match args.info {
+        true => info(&log, &shown, &mut out),
+        false => read(&log, &args.patterns, args.start, args.end, args.limit, &mut out),
+    };
+    match result.and_then(|_| out.flush()) {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| Error::Fatal(e.to_string())),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Usage(help, message)) => {
+            let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap_or_default();
+            eprintln!("error: {message}\n\n{usage}\n\nFor more information, try '--help'.");
+            ExitCode::from(2)
+        }
+        Err(Error::Fatal(message)) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
