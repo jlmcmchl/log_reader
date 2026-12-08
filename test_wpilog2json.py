@@ -25,6 +25,7 @@ def log_file(tmp_path_factory):
     ids = {name: log.start(name, type, f'{{"src":"{name}"}}', 1) for name, type in [
         ("/.schema/struct:Inner", "structschema"),
         ("/.schema/struct:Outer", "structschema"),
+        ("/.schema/struct:Broken", "structschema"),
         ("/bool", "boolean"),
         ("/int", "int64"),
         ("/float", "float"),
@@ -40,11 +41,13 @@ def log_file(tmp_path_factory):
         ("/inners", "struct:Inner[]"),
         ("/early", "struct:Inner"),
         ("/missing", "struct:Missing"),
+        ("/broken", "struct:Broken"),
         ("/raw", "raw"),
     ]}
     log.appendRaw(ids["/early"], struct.pack("<2d", 7, 8), 1_000_000)
     log.appendRaw(ids["/.schema/struct:Inner"], INNER.encode(), 2)
     log.appendRaw(ids["/.schema/struct:Outer"], OUTER.encode(), 2)
+    log.appendRaw(ids["/.schema/struct:Broken"], b"Missing m;double x", 2)
     for t in (1_000_000, 2_000_000, 3_000_000):
         log.appendDouble(ids["/double"], t / 1e6, t)
     log.appendDouble(ids["/double"], math.nan, 4_000_000)
@@ -62,6 +65,7 @@ def log_file(tmp_path_factory):
     log.appendRaw(ids["/outer"], OUTER_BYTES, 1_000_000)
     log.appendRaw(ids["/inners"], struct.pack("<4d", 1, 2, 3, 4), 1_000_000)
     log.appendRaw(ids["/missing"], b"\x01\x02", 1_000_000)
+    log.appendRaw(ids["/broken"], b"\x03\x04", 1_000_000)
     log.appendRaw(ids["/raw"], b"\xde\xad", 1_000_000)
     log.flush()
     del log
@@ -116,6 +120,7 @@ def test_parse_metadata(text, expected):
     ("/inners", [[{"x": 1, "y": 2}, {"x": 3, "y": 4}]]),
     ("/early", [{"x": 7, "y": 8}]),
     ("/missing", ["0102"]),
+    ("/broken", ["0304"]),
     ("/raw", ["dead"]),
 ])
 def test_values(log_file, name, expected):

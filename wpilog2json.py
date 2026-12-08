@@ -10,7 +10,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.request
 from pathlib import Path
 
 import orjson
@@ -98,14 +97,14 @@ def decode_struct(schemas, name, data, pos=0):
 def flatten(schemas, name):
     fmt, shape = "", []
     for ftype, fname, count, bits, enum in schemas[name]:
-        if bits or enum or ftype == "char":
+        if bits or ftype == "char":
             return None
         if ftype in PRIMS:
             fmt += f"{count or ''}{PRIMS[ftype]}"
-            shape.append((fname, count, None))
-        elif sub := flatten(schemas, ftype):
+            shape.append((fname, count, None, enum))
+        elif ftype in schemas and (sub := flatten(schemas, ftype)):
             fmt += sub[0] * (count or 1)
-            shape.append((fname, count, sub[1]))
+            shape.append((fname, count, sub[1], None))
         else:
             return None
     return fmt, shape
@@ -113,11 +112,13 @@ def flatten(schemas, name):
 
 def build(shape, it):
     out = {}
-    for fname, count, sub in shape:
-        if sub is None:
-            out[fname] = [next(it) for _ in range(count)] if count else next(it)
-        else:
+    for fname, count, sub, enum in shape:
+        if sub is not None:
             out[fname] = [build(sub, it) for _ in range(count)] if count else build(sub, it)
+        elif enum:
+            out[fname] = [enum.get(v := next(it), v) for _ in range(count)] if count else enum.get(v := next(it), v)
+        else:
+            out[fname] = [next(it) for _ in range(count)] if count else next(it)
     return out
 
 
@@ -134,21 +135,12 @@ def struct_decoder(schemas, type):
 
 def decoder(type, schemas):
     if type in GETTERS:
-        fn = getattr(DataLogRecord, GETTERS[type])
-    elif type == "json":
-        fn = lambda r: json.loads(r.getString())
-    elif type.startswith("struct:"):
-        fn = struct_decoder(schemas, type)
-    else:
-        return lambda r: r.getRaw().hex()
-
-    def safe(r):
-        try:
-            return fn(r)
-        except (KeyError, ValueError, TypeError, struct.error):
-            return r.getRaw().hex()
-
-    return safe
+        return getattr(DataLogRecord, GETTERS[type])
+    if type == "json":
+        return lambda r: json.loads(r.getString())
+    if type.startswith("struct:"):
+        return struct_decoder(schemas, type)
+    return lambda r: r.getRaw().hex()
 
 
 def decode_generic(record, type, schemas):
@@ -178,9 +170,9 @@ def open_log(path):
     return reader
 
 
-def struct_schemas(reader):
+def struct_schemas(reader, scopes):
     # {prefix: {type: fields}}; prefix is whatever precedes /.schema/struct:, e.g. "" or "NT:"
-    ids, scopes = {}, {}
+    ids = {}
     for r in reader:
         e = r.getEntry()
         if e == 0:
@@ -191,14 +183,21 @@ def struct_schemas(reader):
         elif e in ids:
             prefix, name = ids[e]
             scopes.setdefault(prefix, {})[name] = parse_schema(r.getString())
-    return scopes
+            yield
+
+
+def own_prefix(prefixes, name):
+    return max((p for p in prefixes if name.startswith(p)), key=len, default=None)
+
+
+def complete(schemas, name):
+    return name in schemas and all(t in PRIMS or complete(schemas, t) for t, *_ in schemas[name])
 
 
 def schemas_for(scopes, name):
     # an entry uses the schemas under its own (longest matching) prefix; types missing there
     # fall back to other prefixes, earliest-logged prefix first
-    prefix = max((p for p in scopes if name.startswith(p)), key=len, default=None)
-    return {k: v for s in reversed(scopes.values()) for k, v in s.items()} | scopes.get(prefix, {})
+    return {k: v for s in reversed(scopes.values()) for k, v in s.items()} | scopes.get(own_prefix(scopes, name), {})
 
 
 def parse_metadata(text):
@@ -250,25 +249,45 @@ def info(path, name):
 
 
 def read(path, patterns, start, end, limit):
-    reader, count, live = open_log(path), 0, {}
-    scopes = struct_schemas(reader)
+    reader, count, live, scopes, prefixes = open_log(path), 0, {}, {}, set()
+    ahead = struct_schemas(reader, scopes)
+    write, dumps, newline = sys.stdout.buffer.write, orjson.dumps, orjson.OPT_APPEND_NEWLINE
+
+    def lazy(entry, type):
+        def first(r):
+            if type.startswith("struct:"):
+                ready = lambda: complete(scopes.get(own_prefix({*scopes, *prefixes}, entry[0]), {}), type[7:].removesuffix("[]"))
+                ready() or any(ready() for _ in ahead)
+            entry[1] = decoder(type, schemas_for(scopes, entry[0]))
+            return entry[1](r)
+
+        return first
+
     for r in reader:
         e = r.getEntry()
-        if e == 0:
+        if entry := live.get(e):
+            if start <= (t := r.getTimestamp() / 1e6) <= end:
+                try:
+                    value = entry[1](r)
+                except (KeyError, ValueError, TypeError, struct.error):
+                    value = r.getRaw().hex()
+                write(dumps({"t": t, "name": entry[0], "value": value}, option=newline))
+                count += 1
+                if count == limit:
+                    return
+        elif e == 0:
             if r.isStart():
                 d = r.getStartData()
+                if (i := d.name.find(SCHEMA_PREFIX)) >= 0:
+                    prefixes.add(d.name[:i])
                 wanted = not patterns or any(fnmatch.fnmatchcase(d.name, p) for p in patterns)
                 if wanted and "/.schema/" not in d.name:
-                    live[d.entry] = (d.name, decoder(d.type, schemas_for(scopes, d.name)))
+                    live[d.entry] = entry = [d.name, None]
+                    entry[1] = lazy(entry, d.type)
                 else:
                     live.pop(d.entry, None)
             elif r.isFinish():
                 live.pop(r.getFinishEntry(), None)
-        elif (entry := live.get(e)) and start <= (t := r.getTimestamp() / 1e6) <= end:
-            emit({"t": t, "name": entry[0], "value": entry[1](r)})
-            count += 1
-            if count == limit:
-                return
 
 
 def owlet_platform():
@@ -292,6 +311,8 @@ def owlet_path(compliancy):
     suffix = ".exe" if os.name == "nt" else ""
     if cached := sorted(folder.glob(f"owlet-*-C{compliancy}{suffix}")):
         return cached[-1]
+    import urllib.request
+
     with urllib.request.urlopen(OWLET_INDEX) as f:
         item = pick_owlet(json.load(f), compliancy)
     key = owlet_platform()
