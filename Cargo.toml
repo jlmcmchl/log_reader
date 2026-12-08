@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 itoa = "1"
+lexopt = "0.3.2"
 memmap2 = "0.9.12"
 ryu = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

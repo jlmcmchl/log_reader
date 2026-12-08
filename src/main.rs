@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, ErrorKind, Write};
-use std::process::exit;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -74,7 +75,7 @@ struct Log {
 }
 
 impl Log {
-    fn open(path: &str) -> Option<Log> {
+    fn open(path: &Path) -> Option<Log> {
         let buf = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()?;
         let valid = buf.len() >= 12 && &buf[..6] == b"WPILOG" && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
         valid.then_some(Log { buf })
@@ -665,7 +666,7 @@ fn glob(toks: &[Tok], name: &str) -> bool {
     toks[p..].iter().all(|t| matches!(t, Tok::Star))
 }
 
-fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: i64, out: &mut impl Write) -> io::Result<()> {
+fn read(log: &Log, patterns: &[Vec<Tok>], start: f64, end: f64, limit: u64, out: &mut impl Write) -> io::Result<()> {
     let scopes = struct_schemas(log);
     let mut live: IdMap<(Vec<u8>, Kind)> = IdMap::default();
     let (mut buf, mut count) = (Vec::with_capacity(1 << 17), 0);
@@ -791,72 +792,119 @@ fn info(log: &Log, file: &str, out: &mut impl Write) -> io::Result<()> {
     out.write_all(&buf)
 }
 
-fn display_path(p: &str) -> String {
-    let joined = p.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/");
-    match (p.starts_with('/'), joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".to_string(),
-        _ => joined,
-    }
+const HELP: &str = "Read WPILib .wpilog or CTRE .hoot files as JSON.
+
+Usage: wpilog2json <COMMAND> FILE [OPTIONS]
+
+Commands:
+  info  List entries with type, metadata, count and time range
+  read  Print records as JSON Lines: {t, name, value}
+
+Run 'wpilog2json <COMMAND> --help' for a command's options.
+";
+
+const INFO_HELP: &str = "List entries with type, metadata, count and time range.
+
+Usage: wpilog2json info FILE
+
+Options:
+  -h, --help  Show this help
+";
+
+const READ_HELP: &str = "Print records as JSON Lines: {t, name, value}.
+
+Usage: wpilog2json read FILE [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
+
+Options:
+  -e, --entry GLOB  Entry name glob (*, ?, [...]); repeatable
+      --start SEC   First timestamp in seconds
+      --end SEC     Last timestamp in seconds
+      --limit N     Stop after N records
+  -h, --help        Show this help
+";
+
+struct Args {
+    info: bool,
+    file: PathBuf,
+    patterns: Vec<Vec<Tok>>,
+    start: f64,
+    end: f64,
+    limit: u64,
 }
 
-const USAGE: &str = "usage: wpilog2json info FILE\n       wpilog2json read FILE [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]";
-
-fn fail(code: i32, message: &str) -> ! {
-    eprintln!("{message}");
-    exit(code)
-}
-
-fn number<T: std::str::FromStr>(flag: &str, value: Option<String>) -> T {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| fail(2, &format!("{USAGE}\nerror: argument {flag}: expected a number")))
-}
-
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().unwrap_or_default();
-    if !matches!(command.as_str(), "info" | "read") {
-        fail(if command == "-h" || command == "--help" { 0 } else { 2 }, USAGE);
-    }
+fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
+    use lexopt::prelude::*;
+    let mut p = lexopt::Parser::from_env();
+    let info = match p.next()? {
+        Some(Value(c)) if c == "info" => true,
+        Some(Value(c)) if c == "read" => false,
+        Some(Value(c)) => return Err(format!("unknown command '{}'", c.display()).into()),
+        Some(Short('h') | Long("help")) => return Ok(None),
+        Some(arg) => return Err(arg.unexpected()),
+        None => return Err("missing command".into()),
+    };
+    *help = if info { INFO_HELP } else { READ_HELP };
     let (mut file, mut patterns, mut start, mut end, mut limit) = (None, Vec::new(), f64::NEG_INFINITY, f64::INFINITY, 0);
-    while let Some(arg) = args.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ if arg.starts_with("-e") && arg.len() > 2 => ("-e".to_string(), Some(arg[2..].to_string())),
-            _ => (arg.clone(), None),
-        };
-        let mut value = || inline.clone().or_else(|| args.next());
-        match (command.as_str(), flag.as_str()) {
-            (_, "-h" | "--help") => fail(0, USAGE),
-            ("read", "-e" | "--entry") => patterns.push(compile(&value().unwrap_or_else(|| fail(2, USAGE)))),
-            ("read", "--start") => start = number(&flag, value()),
-            ("read", "--end") => end = number(&flag, value()),
-            ("read", "--limit") => limit = number(&flag, value()),
-            _ if file.is_none() && !(arg.starts_with('-') && arg.len() > 1) => file = Some(arg),
-            _ => fail(2, &format!("{USAGE}\nerror: unrecognized arguments: {arg}")),
+    while let Some(arg) = p.next()? {
+        match arg {
+            Short('h') | Long("help") => return Ok(None),
+            Short('e') | Long("entry") if !info => patterns.push(compile(&p.value()?.string()?)),
+            Long("start") if !info => start = p.value()?.parse()?,
+            Long("end") if !info => end = p.value()?.parse()?,
+            Long("limit") if !info => limit = p.value()?.parse()?,
+            Value(v) if file.is_none() => file = Some(PathBuf::from(v)),
+            _ => return Err(arg.unexpected()),
         }
     }
-    let file = file.unwrap_or_else(|| fail(2, &format!("{USAGE}\nerror: the following arguments are required: file")));
-    let shown = display_path(&file);
-    if !std::fs::metadata(&file).is_ok_and(|m| m.is_file()) {
-        fail(1, &format!("error: {shown} not found"));
+    let file = file.ok_or("missing FILE")?;
+    Ok(Some(Args { info, file, patterns, start, end, limit }))
+}
+
+enum Error {
+    Usage(&'static str, String),
+    Fatal(String),
+}
+
+fn run() -> Result<(), Error> {
+    let mut help = HELP;
+    let Some(args) = parse(&mut help).map_err(|e| Error::Usage(help, e.to_string()))? else {
+        let _ = io::stdout().write_all(help.as_bytes());
+        return Ok(());
+    };
+    let shown = args.file.display().to_string();
+    if !args.file.is_file() {
+        return Err(Error::Fatal(format!("{shown} not found")));
     }
-    if file.to_lowercase().ends_with(".hoot") {
-        fail(1, "error: hoot files are not supported by this build");
+    if args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot")) {
+        return Err(Error::Fatal("hoot files are not supported by this build".into()));
     }
-    let log = Log::open(&file).unwrap_or_else(|| fail(1, &format!("error: {shown} is not a valid wpilog file")));
+    let log = Log::open(&args.file).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?;
     #[cfg(target_os = "linux")]
     unsafe {
         libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);
     }
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let result = match command.as_str() {
-        "info" => info(&log, &shown, &mut out),
-        _ => read(&log, &patterns, start, end, limit, &mut out),
+    let mut out = io::stdout().lock();
+    let result = match args.info {
+        true => info(&log, &shown, &mut out),
+        false => read(&log, &args.patterns, args.start, args.end, args.limit, &mut out),
     };
     match result.and_then(|_| out.flush()) {
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => exit(0),
-        Err(e) => fail(1, &format!("error: {e}")),
-        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| Error::Fatal(e.to_string())),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Usage(help, message)) => {
+            let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap_or_default();
+            eprintln!("error: {message}\n\n{usage}\n\nFor more information, try '--help'.");
+            ExitCode::from(2)
+        }
+        Err(Error::Fatal(message)) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
     }
 }
