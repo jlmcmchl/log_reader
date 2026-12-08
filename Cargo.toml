@@ -1,0 +1,18 @@
+[package]
+name = "wpilog2json"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+itoa = "1"
+memmap2 = "0.9.12"
+ryu = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
