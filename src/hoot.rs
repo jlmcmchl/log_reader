@@ -40,7 +40,7 @@ fn compliancy(hoot: &Path) -> Result<u8, String> {
     }
 }
 
-fn version_key(version: &str) -> Vec<u64> {
+pub(crate) fn version_key(version: &str) -> Vec<u64> {
     version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(u64::MAX)).collect()
 }
 
@@ -77,8 +77,6 @@ fn owlet_path(compliancy: u8) -> Result<PathBuf, String> {
 }
 
 fn download(folder: &Path, compliancy: u8) -> Result<PathBuf, String> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let key = platform_key(OS, ARCH);
     let index: Value = serde_json::from_slice(&get(INDEX)?).map_err(|e| format!("cannot read the owlet index: {e}"))?;
     let item = pick_owlet(&index, compliancy, key).ok_or(format!("no owlet release supports hoot compliancy {compliancy} on {key}"))?;
@@ -100,7 +98,9 @@ fn download(folder: &Path, compliancy: u8) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn get(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn get(url: &str) -> Result<Vec<u8>, String> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     ureq::get(url)
         .call()
         .and_then(|mut r| r.body_mut().with_config().limit(u64::MAX).read_to_vec())

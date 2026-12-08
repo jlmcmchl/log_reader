@@ -284,7 +284,7 @@ fn truncated_log_stops_at_last_full_record() {
 
 #[test]
 fn help() {
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["--help"], "Read WPILib"),
         (&["-h"], "Read WPILib"),
         (&["info", "--help"], "List entries"),
@@ -292,6 +292,7 @@ fn help() {
         (&["read", "x.wpilog", "--help"], "Print records"),
         (&["snapshot", "-h"], "Print each entry's latest"),
         (&["stats", "-h"], "Print count"),
+        (&["update", "--help"], "Replace this executable"),
     ];
     for (args, first) in cases {
         assert!(stdout(args).starts_with(first), "{args:?}");
@@ -301,7 +302,7 @@ fn help() {
 #[test]
 fn usage_errors() {
     let log = main_log();
-    let cases: [&[&str]; 13] = [
+    let cases: [&[&str]; 15] = [
         &[],
         &["bogus"],
         &["read"],
@@ -315,6 +316,8 @@ fn usage_errors() {
         &["snapshot", log],
         &["snapshot", log, "--at", "1", "--start", "0"],
         &["stats", log, "--every", "1"],
+        &["update", "foo"],
+        &["update", "-e", "x"],
     ];
     for args in cases {
         let out = run(args);

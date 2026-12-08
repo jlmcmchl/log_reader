@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use serde_json::Value;
 
 mod hoot;
+mod update;
 
 const SCHEMA_PREFIX: &str = "/.schema/struct:";
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -990,6 +991,7 @@ Commands:
   read      Print records as JSON Lines: {t, name, value}
   snapshot  Print each entry's latest value at a time
   stats     Print count, min, max and mean of numeric entries
+  update    Replace this executable with the latest release
 
 Run 'wpilog2json <COMMAND> --help' for a command's options.
 ";
@@ -1041,12 +1043,21 @@ Options:
   -h, --help          Show this help
 ";
 
+const UPDATE_HELP: &str = "Replace this executable with the latest release from GitHub.
+
+Usage: wpilog2json update
+
+Options:
+  -h, --help          Show this help
+";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cmd {
     Info,
     Read,
     Snapshot,
     Stats,
+    Update,
 }
 
 struct Args {
@@ -1068,6 +1079,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
         Some(Value(c)) if c == "read" => Cmd::Read,
         Some(Value(c)) if c == "snapshot" => Cmd::Snapshot,
         Some(Value(c)) if c == "stats" => Cmd::Stats,
+        Some(Value(c)) if c == "update" => Cmd::Update,
         Some(Value(c)) => return Err(format!("unknown command '{}'", c.display()).into()),
         Some(Short('h') | Long("help")) => return Ok(None),
         Some(arg) => return Err(arg.unexpected()),
@@ -1078,6 +1090,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
         Cmd::Read => READ_HELP,
         Cmd::Snapshot => SNAPSHOT_HELP,
         Cmd::Stats => STATS_HELP,
+        Cmd::Update => UPDATE_HELP,
     };
     let windowed = matches!(cmd, Cmd::Read | Cmd::Stats);
     let (mut file, mut filter, mut at) = (None, Filter::default(), None);
@@ -1085,6 +1098,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
     while let Some(arg) = p.next()? {
         match arg {
             Short('h') | Long("help") => return Ok(None),
+            _ if cmd == Cmd::Update => return Err(arg.unexpected()),
             Short('e') | Long("entry") => filter.include.push(compile(&p.value()?.string()?)),
             Short('x') | Long("exclude") => filter.exclude.push(compile(&p.value()?.string()?)),
             Long("start") if windowed => start = p.value()?.parse()?,
@@ -1096,11 +1110,13 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
             _ => return Err(arg.unexpected()),
         }
     }
-    let file = file.ok_or("missing FILE")?;
+    if cmd != Cmd::Update && file.is_none() {
+        return Err("missing FILE".into());
+    }
     if cmd == Cmd::Snapshot && at.is_none() {
         return Err("missing --at".into());
     }
-    Ok(Some(Args { cmd, file, filter, start, end, every, limit, at: at.unwrap_or_default() }))
+    Ok(Some(Args { cmd, file: file.unwrap_or_default(), filter, start, end, every, limit, at: at.unwrap_or_default() }))
 }
 
 enum Error {
@@ -1114,6 +1130,10 @@ fn run() -> Result<(), Error> {
         let _ = io::stdout().write_all(help.as_bytes());
         return Ok(());
     };
+    if args.cmd == Cmd::Update {
+        println!("{}", update::update().map_err(Error::Fatal)?);
+        return Ok(());
+    }
     let shown = args.file.display().to_string();
     if !args.file.is_file() {
         return Err(Error::Fatal(format!("{shown} not found")));
@@ -1134,6 +1154,7 @@ fn run() -> Result<(), Error> {
         Cmd::Read => read(&log, &args, &mut out),
         Cmd::Snapshot => snapshot(&log, &args.filter, args.at, &mut out),
         Cmd::Stats => stats(&log, &args, &mut out),
+        Cmd::Update => unreachable!(),
     };
     match result.and_then(|_| out.flush()) {
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),

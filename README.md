@@ -4,15 +4,29 @@ A small command-line tool that reads WPILib `.wpilog` files, and CTRE `.hoot` fi
 
 ## Install
 
-Download the binary for your OS from the [Releases](../../releases) page. It is a single file with nothing else to install.
+On macOS or Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tervay/wpilog2json/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tervay/wpilog2json/main/install.ps1 | iex
+```
+
+The script downloads the latest release to `~/.local/bin/wpilog2json` (on Windows, `%LOCALAPPDATA%\Programs\wpilog2json\wpilog2json.exe`) and adds that folder to your PATH. Open a new terminal afterwards.
+
+To update, run `wpilog2json update`. It downloads the latest release for your OS and replaces the executable in place, keeping its name and folder. A copy from `cargo install` is replaced with the release binary too.
+
+You can also download the binary for your OS from the [Releases](../../releases) page. It is a single file with nothing else to install. On macOS, a binary downloaded in a browser may be blocked the first time it runs. To unblock it, run `xattr -d com.apple.quarantine wpilog2json-macos-*`.
 
 Or build it from source with [Rust](https://rustup.rs/):
 
 ```sh
 cargo install --git https://github.com/tervay/wpilog2json
 ```
-
-On macOS, a downloaded binary may be blocked the first time it runs. To unblock it, run `xattr -d com.apple.quarantine wpilog2json-macos-*`.
 
 The examples below use [jq](https://jqlang.org/). On Windows, install it with `winget install jqlang.jq`, then open a new terminal.
 
@@ -23,6 +37,7 @@ wpilog2json info LOG [-e GLOB ...] [-x GLOB ...]
 wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N]
 wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...]
 wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
+wpilog2json update
 ```
 
 Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
