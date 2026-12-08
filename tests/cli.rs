@@ -301,6 +301,17 @@ fn file_errors() {
 }
 
 #[test]
+fn hoot_errors() {
+    let mut old = [0; 71];
+    old[70] = 5;
+    for (bytes, message) in [(&old[..], "before Phoenix 2024"), (b"short", "is not a valid hoot file")] {
+        let out = run(&["info", &save(&format!("{}.HOOT", bytes.len()), bytes)]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+    }
+}
+
+#[test]
 fn broken_pipe_exits_quietly() {
     let mut w = Writer::new("");
     let id = w.start("/d", "double", "");

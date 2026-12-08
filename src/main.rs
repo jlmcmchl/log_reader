@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use serde_json::Value;
 
+mod hoot;
+
 const SCHEMA_PREFIX: &str = "/.schema/struct:";
 const HEX: &[u8; 16] = b"0123456789abcdef";
 const MAX_DEPTH: usize = 64;
@@ -875,10 +877,12 @@ fn run() -> Result<(), Error> {
     if !args.file.is_file() {
         return Err(Error::Fatal(format!("{shown} not found")));
     }
-    if args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot")) {
-        return Err(Error::Fatal("hoot files are not supported by this build".into()));
-    }
-    let log = Log::open(&args.file).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?;
+    let converted = match args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot")) {
+        true => Some(hoot::to_wpilog(&args.file).map_err(Error::Fatal)?),
+        false => None,
+    };
+    let path = converted.as_ref().map_or(args.file.as_path(), |t| &t.0);
+    let log = Log::open(path).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?;
     #[cfg(target_os = "linux")]
     unsafe {
         libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);
