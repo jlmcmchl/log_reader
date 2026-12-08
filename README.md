@@ -27,8 +27,10 @@ wpilog2json read LOG [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
 
 ```json
 {"file":"match.wpilog","extraHeader":"","start":5.29,"end":487.33,"entries":[
-  {"name":"/Drive/Pose","type":"struct:Pose2d","metadata":"","count":22409,"first":5.29,"last":487.33}]}
+  {"name":"/Drive/Pose","type":"struct:Pose2d","metadata":{"source":"AdvantageKit"},"count":22409,"first":5.29,"last":487.33}]}
 ```
+
+`metadata` is an object when the log stores it as a JSON object (AdvantageKit puts units there), and a string otherwise.
 
 `read` prints one JSON object per record. `t` is the time in seconds.
 
@@ -44,6 +46,7 @@ wpilog2json read LOG [-e GLOB ...] [--start SEC] [--end SEC] [--limit N]
 
 ```sh
 wpilog2json info match.wpilog | jq -r '.entries[] | "\(.name)\t\(.type)\t\(.count)"'
+wpilog2json info match.wpilog | jq -r '.entries[] | select(.metadata.unit?) | "\(.name)\t\(.metadata.unit)"'
 wpilog2json read match.wpilog -e '/Drive/*' --start 20 --end 25
 wpilog2json read match.wpilog -e '/RealOutputs/Odometry/RobotPose' | jq -c '[.t, .value.translation.x, .value.translation.y]'
 wpilog2json read match.wpilog -e '/DriverStation/Enabled' | jq -s 'map(select(.value)) | first'

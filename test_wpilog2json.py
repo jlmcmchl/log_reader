@@ -85,8 +85,19 @@ def test_info(log_file):
     info = json.loads(run("info", log_file), parse_constant=pytest.fail)
     by_name = {e["name"]: e for e in info["entries"]}
     assert not any(n.startswith("/.schema") for n in by_name)
-    assert by_name["/double"] == {"name": "/double", "type": "double", "metadata": '{"src":"/double"}', "count": 5, "first": 1.0, "last": 5.0}
+    assert by_name["/double"] == {"name": "/double", "type": "double", "metadata": {"src": "/double"}, "count": 5, "first": 1.0, "last": 5.0}
     assert (info["start"], info["end"]) == (1.0, 5.0)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ('{"unit":"Volt"}', {"unit": "Volt"}),
+    ("", ""),
+    ("plain text", "plain text"),
+    ("42", "42"),
+    ("[1]", "[1]"),
+])
+def test_parse_metadata(text, expected):
+    assert wpilog2json.parse_metadata(text) == expected
 
 
 @pytest.mark.parametrize("name, expected", [

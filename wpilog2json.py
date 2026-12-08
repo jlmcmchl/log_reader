@@ -201,6 +201,14 @@ def schemas_for(scopes, name):
     return {k: v for s in reversed(scopes.values()) for k, v in s.items()} | scopes.get(prefix, {})
 
 
+def parse_metadata(text):
+    try:
+        value = orjson.loads(text)
+    except orjson.JSONDecodeError:
+        return text
+    return value if isinstance(value, dict) else text
+
+
 def info(path, name):
     reader, live, stats = open_log(path), {}, {}
     for r in reader:
@@ -229,6 +237,7 @@ def info(path, name):
     entries = sorted((s for s in stats.values() if s["count"]), key=lambda s: s["name"])
     for s in entries:
         s["first"], s["last"] = s["first"] / 1e6, s["last"] / 1e6
+        s["metadata"] = parse_metadata(s["metadata"])
     emit(
         {
             "file": str(name),
