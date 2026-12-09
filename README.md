@@ -107,3 +107,7 @@ cargo build --release
 ```
 
 The binary is `target/release/wpilog2json`. Push a tag such as `v0.4.0` to build binaries for Linux (x86_64 and arm64), Windows, and macOS (arm64 and x86_64) and attach them to a GitHub release.
+
+## License
+
+[MIT](LICENSE)

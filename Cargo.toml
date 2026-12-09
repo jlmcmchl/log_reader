@@ -2,6 +2,7 @@
 name = "wpilog2json"
 version = "0.7.1"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 itoa = "1"
