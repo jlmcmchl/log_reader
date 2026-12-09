@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::hoot::{get, version_key};
+use crate::owlet::{get, version_key};
 
 const LATEST: &str = "https://api.github.com/repos/tervay/wpilog2json/releases/latest";
 const DOWNLOAD: &str = "https://github.com/tervay/wpilog2json/releases/download";

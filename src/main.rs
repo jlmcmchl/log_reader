@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, ErrorKind, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -9,6 +10,7 @@ use std::sync::mpsc;
 use serde_json::Value;
 
 mod hoot;
+mod owlet;
 mod update;
 
 const SCHEMA_PREFIX: &str = "/.schema/struct:";
@@ -78,36 +80,61 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
-struct Log {
-    buf: memmap2::Mmap,
+fn map(path: &Path) -> Option<memmap2::Mmap> {
+    unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()
+}
+
+fn wpilog_records(buf: &[u8]) -> Records<'_> {
+    let start = 12 + le(&buf[8..12]) as usize;
+    Records { buf, pos: if start > buf.len() { usize::MAX } else { start } }
+}
+
+enum Log {
+    Wpilog(memmap2::Mmap),
+    Hoot(hoot::Hoot),
 }
 
 impl Log {
     fn open(path: &Path) -> Option<Log> {
-        let buf = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()?;
+        let buf = map(path)?;
         let valid = buf.len() >= 12 && &buf[..6] == b"WPILOG" && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
-        valid.then_some(Log { buf })
-    }
-
-    fn header_len(&self) -> usize {
-        le(&self.buf[8..12]) as usize
+        valid.then_some(Log::Wpilog(buf))
     }
 
     fn extra_header(&self) -> String {
-        String::from_utf8_lossy(self.buf[12..].get(..self.header_len()).unwrap_or_default()).into_owned()
+        match self {
+            Log::Wpilog(buf) => String::from_utf8_lossy(buf[12..].get(..le(&buf[8..12]) as usize).unwrap_or_default()).into_owned(),
+            Log::Hoot(h) => h.name().to_string(),
+        }
     }
 
-    fn records(&self) -> Records<'_> {
-        let start = 12 + self.header_len();
-        Records { buf: &self.buf, pos: if start > self.buf.len() { usize::MAX } else { start } }
+    /// Streams the log's entries and records. Borrowed data lives only until the callback returns.
+    fn scan(&self, filter: &Filter, mut f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
+        match self {
+            Log::Wpilog(buf) => {
+                for r in wpilog_records(buf) {
+                    let event = match r.entry {
+                        0 => match control(r.data) {
+                            Some(e) => e,
+                            None => continue,
+                        },
+                        _ => Event::Data(r),
+                    };
+                    if f(event).is_break() {
+                        return;
+                    }
+                }
+            }
+            Log::Hoot(h) => h.scan(filter, f),
+        }
     }
 }
 
-enum Control<'a> {
+enum Event<'a> {
     Start(u32, &'a str, &'a str, &'a str),
     Finish(u32),
     Metadata(u32, &'a str),
-    Other,
+    Data(Record<'a>),
 }
 
 fn read_str<'a>(buf: &mut &'a [u8]) -> Option<&'a str> {
@@ -117,17 +144,14 @@ fn read_str<'a>(buf: &mut &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(s).ok()
 }
 
-fn control(d: &[u8]) -> Control<'_> {
+fn control(d: &[u8]) -> Option<Event<'_>> {
     let id = || le(&d[1..5]) as u32;
     let mut rest = d.get(5..).unwrap_or_default();
     match (d.first(), d.len()) {
-        (Some(0), 17..) => match (read_str(&mut rest), read_str(&mut rest), read_str(&mut rest)) {
-            (Some(name), Some(ty), Some(meta)) => Control::Start(id(), name, ty, meta),
-            _ => Control::Other,
-        },
-        (Some(1), 5) => Control::Finish(id()),
-        (Some(2), 9..) => read_str(&mut rest).map_or(Control::Other, |meta| Control::Metadata(id(), meta)),
-        _ => Control::Other,
+        (Some(0), 17..) => Some(Event::Start(id(), read_str(&mut rest)?, read_str(&mut rest)?, read_str(&mut rest)?)),
+        (Some(1), 5) => Some(Event::Finish(id())),
+        (Some(2), 9..) => Some(Event::Metadata(id(), read_str(&mut rest)?)),
+        _ => None,
     }
 }
 
@@ -265,31 +289,57 @@ fn parse_schema(text: &str) -> Option<Vec<Field>> {
     text.split(';').filter_map(|d| parse_decl(d).transpose()).collect::<Result<_, _>>().ok()
 }
 
-fn struct_schemas(log: &Log) -> Vec<(String, Schemas)> {
-    let (mut ids, mut scopes) = (IdMap::default(), Vec::<(String, Schemas)>::new());
-    for r in log.records() {
-        if r.entry == 0 {
-            match control(r.data) {
-                Control::Start(id, name, _, _) => {
-                    if let Some(i) = name.find(SCHEMA_PREFIX) {
-                        ids.insert(id, (&name[..i], &name[i + SCHEMA_PREFIX.len()..]));
-                    }
-                }
-                Control::Finish(id) => {
-                    ids.remove(&id);
-                }
-                _ => {}
-            }
-        } else if let Some(&(prefix, name)) = ids.get(&r.entry) {
-            let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else { continue };
-            let i = scopes.iter().position(|(p, _)| p == prefix).unwrap_or_else(|| {
-                scopes.push((prefix.to_string(), Schemas::new()));
-                scopes.len() - 1
-            });
-            scopes[i].1.insert(name.to_string(), Rc::new(fields));
+/// Struct schemas by entry-name prefix. A wpilog is scanned for them up front. A hoot log is too big to
+/// decode twice, but its decoder starts struct entries only after their schemas, so they are collected
+/// as the main scan streams past.
+#[derive(Default)]
+struct SchemaScan {
+    streaming: bool,
+    ids: IdMap<(String, String)>,
+    scopes: Vec<(String, Schemas)>,
+}
+
+impl SchemaScan {
+    fn new(log: &Log) -> SchemaScan {
+        let mut scan = SchemaScan::default();
+        match log {
+            Log::Wpilog(_) => log.scan(&Filter::default(), |e| {
+                scan.add(&e);
+                ControlFlow::Continue(())
+            }),
+            Log::Hoot(_) => scan.streaming = true,
+        }
+        scan
+    }
+
+    fn observe(&mut self, e: &Event) {
+        if self.streaming {
+            self.add(e);
         }
     }
-    scopes
+
+    fn add(&mut self, e: &Event) {
+        match *e {
+            Event::Start(id, name, _, _) => {
+                if let Some(i) = name.find(SCHEMA_PREFIX) {
+                    self.ids.insert(id, (name[..i].to_string(), name[i + SCHEMA_PREFIX.len()..].to_string()));
+                }
+            }
+            Event::Finish(id) => {
+                self.ids.remove(&id);
+            }
+            Event::Data(ref r) => {
+                let Some((prefix, name)) = self.ids.get(&r.entry) else { return };
+                let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else { return };
+                let i = self.scopes.iter().position(|(p, _)| p == prefix).unwrap_or_else(|| {
+                    self.scopes.push((prefix.to_string(), Schemas::new()));
+                    self.scopes.len() - 1
+                });
+                self.scopes[i].1.insert(name.to_string(), Rc::new(fields));
+            }
+            Event::Metadata(..) => {}
+        }
+    }
 }
 
 fn schemas_for(scopes: &[(String, Schemas)], name: &str) -> Schemas {
@@ -762,100 +812,106 @@ fn read(log: &Log, args: &Args, out: &mut (impl Write + Send)) -> io::Result<()>
 }
 
 fn format_records(log: &Log, args: &Args, mut flush: impl FnMut(&mut Vec<u8>) -> bool) {
-    let scopes = struct_schemas(log);
+    let mut schemas = SchemaScan::new(log);
     let every = (args.every * 1e6) as i64;
     let mut live: IdMap<(Vec<u8>, Kind, i64)> = IdMap::default();
-    let (mut buf, mut count) = (Vec::with_capacity(1 << 21), 0);
+    let (mut buf, mut count, mut closed) = (Vec::with_capacity(1 << 21), 0, false);
     let (mut stamp_ts, mut stamp, mut inside) = (None, Vec::new(), false);
-    for r in log.records() {
-        if r.entry == 0 {
-            match control(r.data) {
-                Control::Start(id, name, ty, _) => {
-                    if args.filter.wants(name) {
-                        let mut head = b",\"name\":".to_vec();
-                        put_str(&mut head, name);
-                        head.extend_from_slice(b",\"value\":");
-                        live.insert(id, (head, Kind::new(ty, name, &scopes), i64::MIN));
-                    } else {
-                        live.remove(&id);
-                    }
-                }
-                Control::Finish(id) => {
+    log.scan(&args.filter, |e| {
+        schemas.observe(&e);
+        match e {
+            Event::Start(id, name, ty, _) => {
+                if args.filter.wants(name) {
+                    let mut head = b",\"name\":".to_vec();
+                    put_str(&mut head, name);
+                    head.extend_from_slice(b",\"value\":");
+                    live.insert(id, (head, Kind::new(ty, name, &schemas.scopes), i64::MIN));
+                } else {
                     live.remove(&id);
                 }
-                _ => {}
             }
-        } else if let Some((head, kind, last)) = live.get_mut(&r.entry) {
-            if stamp_ts != Some(r.timestamp) {
-                let t = r.timestamp as f64 / 1e6;
-                inside = args.start <= t && t <= args.end;
-                stamp.clear();
-                stamp.extend_from_slice(b"{\"t\":");
-                put_seconds(&mut stamp, r.timestamp);
-                stamp_ts = Some(r.timestamp);
+            Event::Finish(id) => {
+                live.remove(&id);
             }
-            if inside && (every <= 0 || r.timestamp.saturating_sub(*last) >= every) {
-                *last = r.timestamp;
-                buf.extend_from_slice(&stamp);
-                buf.extend_from_slice(head);
-                kind.put_or_hex(&mut buf, r.data);
-                buf.extend_from_slice(b"}\n");
-                if buf.len() >= 1 << 20 && !flush(&mut buf) {
-                    return;
+            Event::Data(r) => {
+                let Some((head, kind, last)) = live.get_mut(&r.entry) else { return ControlFlow::Continue(()) };
+                if stamp_ts != Some(r.timestamp) {
+                    let t = r.timestamp as f64 / 1e6;
+                    inside = args.start <= t && t <= args.end;
+                    stamp.clear();
+                    stamp.extend_from_slice(b"{\"t\":");
+                    put_seconds(&mut stamp, r.timestamp);
+                    stamp_ts = Some(r.timestamp);
                 }
-                count += 1;
-                if count == args.limit {
-                    break;
+                if inside && (every <= 0 || r.timestamp.saturating_sub(*last) >= every) {
+                    *last = r.timestamp;
+                    buf.extend_from_slice(&stamp);
+                    buf.extend_from_slice(head);
+                    kind.put_or_hex(&mut buf, r.data);
+                    buf.extend_from_slice(b"}\n");
+                    if buf.len() >= 1 << 20 && !flush(&mut buf) {
+                        closed = true;
+                        return ControlFlow::Break(());
+                    }
+                    count += 1;
+                    if count == args.limit {
+                        return ControlFlow::Break(());
+                    }
                 }
             }
+            Event::Metadata(..) => {}
         }
+        ControlFlow::Continue(())
+    });
+    if !closed {
+        flush(&mut buf);
     }
-    flush(&mut buf);
 }
 
-struct Stat<'a> {
-    name: &'a str,
-    ty: &'a str,
-    meta: &'a str,
+struct Stat {
+    name: String,
+    ty: String,
+    meta: String,
     count: u64,
     first: i64,
     last: i64,
 }
 
 fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Result<()> {
-    let (mut stats, mut index, mut live) = (Vec::<Stat>::new(), HashMap::new(), IdMap::default());
-    for r in log.records() {
-        if r.entry == 0 {
-            match control(r.data) {
-                Control::Start(id, name, ty, meta) if filter.wants(name) => {
-                    let i = *index.entry(name).or_insert_with(|| {
-                        stats.push(Stat { name, ty, meta, count: 0, first: i64::MAX, last: i64::MIN });
-                        stats.len() - 1
-                    });
-                    if stats[i].count == 0 {
-                        (stats[i].ty, stats[i].meta) = (ty, meta);
-                    }
-                    live.insert(id, i);
+    let (mut stats, mut index, mut live) = (Vec::<Stat>::new(), HashMap::<String, usize>::new(), IdMap::default());
+    log.scan(filter, |e| {
+        match e {
+            Event::Start(id, name, ty, meta) if filter.wants(name) => {
+                let i = *index.entry(name.to_string()).or_insert_with(|| {
+                    stats.push(Stat { name: name.to_string(), ty: String::new(), meta: String::new(), count: 0, first: i64::MAX, last: i64::MIN });
+                    stats.len() - 1
+                });
+                if stats[i].count == 0 {
+                    (stats[i].ty, stats[i].meta) = (ty.to_string(), meta.to_string());
                 }
-                Control::Metadata(id, meta) => {
-                    if let Some(&i) = live.get(&id).filter(|&&i| stats[i].count == 0) {
-                        stats[i].meta = meta;
-                    }
-                }
-                Control::Start(id, ..) | Control::Finish(id) => {
-                    live.remove(&id);
-                }
-                _ => {}
+                live.insert(id, i);
             }
-        } else if let Some(&i) = live.get(&r.entry) {
-            let s = &mut stats[i];
-            s.count += 1;
-            s.first = s.first.min(r.timestamp);
-            s.last = s.last.max(r.timestamp);
+            Event::Metadata(id, meta) => {
+                if let Some(&i) = live.get(&id).filter(|&&i| stats[i].count == 0) {
+                    stats[i].meta = meta.to_string();
+                }
+            }
+            Event::Start(id, ..) | Event::Finish(id) => {
+                live.remove(&id);
+            }
+            Event::Data(r) => {
+                if let Some(&i) = live.get(&r.entry) {
+                    let s = &mut stats[i];
+                    s.count += 1;
+                    s.first = s.first.min(r.timestamp);
+                    s.last = s.last.max(r.timestamp);
+                }
+            }
         }
-    }
+        ControlFlow::Continue(())
+    });
     let mut entries: Vec<&Stat> = stats.iter().filter(|s| s.count > 0).collect();
-    entries.sort_by_key(|s| s.name);
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let seconds = |t: Option<i64>, out: &mut Vec<u8>| match t {
         Some(t) => put_f64(out, t as f64 / 1e6),
         None => out.extend_from_slice(b"null"),
@@ -871,13 +927,13 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
     buf.extend_from_slice(b",\"entries\":");
     put_list(&mut buf, entries.iter(), |out, s| {
         out.extend_from_slice(b"{\"name\":");
-        put_str(out, s.name);
+        put_str(out, &s.name);
         out.extend_from_slice(b",\"type\":");
-        put_str(out, s.ty);
+        put_str(out, &s.ty);
         out.extend_from_slice(b",\"metadata\":");
-        match serde_json::from_str(s.meta) {
+        match serde_json::from_str(&s.meta) {
             Ok(Value::Object(o)) => put_json(out, &Value::Object(o)),
-            _ => put_str(out, s.meta),
+            _ => put_str(out, &s.meta),
         }
         out.extend_from_slice(b",\"count\":");
         put_int(out, s.count);
@@ -892,44 +948,59 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
 }
 
 fn snapshot(log: &Log, filter: &Filter, at: f64, out: &mut impl Write) -> io::Result<()> {
-    let scopes = struct_schemas(log);
-    let (mut kinds, mut live, mut latest) = (Vec::new(), IdMap::default(), HashMap::<&str, (i64, &[u8], usize)>::new());
-    for r in log.records() {
-        if r.entry == 0 {
-            match control(r.data) {
-                Control::Start(id, name, ty, _) if filter.wants(name) => {
-                    kinds.push((name, Kind::new(ty, name, &scopes)));
-                    live.insert(id, kinds.len() - 1);
-                }
-                Control::Start(id, ..) | Control::Finish(id) => {
-                    live.remove(&id);
-                }
-                _ => {}
+    let mut schemas = SchemaScan::new(log);
+    // Entries that share a name share a slot, which holds the latest record's time, value and entry kind.
+    let (mut kinds, mut live) = (Vec::new(), IdMap::default());
+    let (mut slots, mut latest) = (HashMap::<String, usize>::new(), Vec::<(String, Option<(i64, Vec<u8>, usize)>)>::new());
+    log.scan(filter, |e| {
+        schemas.observe(&e);
+        match e {
+            Event::Start(id, name, ty, _) if filter.wants(name) => {
+                kinds.push(Kind::new(ty, name, &schemas.scopes));
+                let slot = *slots.entry(name.to_string()).or_insert_with(|| {
+                    latest.push((name.to_string(), None));
+                    latest.len() - 1
+                });
+                live.insert(id, (kinds.len() - 1, slot));
             }
-        } else if let Some(&k) = live.get(&r.entry)
-            && r.timestamp as f64 / 1e6 <= at
-            && latest.get(kinds[k].0).is_none_or(|&(t, ..)| r.timestamp >= t)
-        {
-            latest.insert(kinds[k].0, (r.timestamp, r.data, k));
+            Event::Start(id, ..) | Event::Finish(id) => {
+                live.remove(&id);
+            }
+            Event::Data(r) => {
+                if let Some(&(k, slot)) = live.get(&r.entry)
+                    && r.timestamp as f64 / 1e6 <= at
+                {
+                    match &mut latest[slot].1 {
+                        Some((t, _, _)) if r.timestamp < *t => {}
+                        Some((t, data, kind)) => {
+                            (*t, *kind) = (r.timestamp, k);
+                            data.clear();
+                            data.extend_from_slice(r.data);
+                        }
+                        none => *none = Some((r.timestamp, r.data.to_vec(), k)),
+                    }
+                }
+            }
+            Event::Metadata(..) => {}
         }
-    }
-    let mut rows: Vec<_> = latest.into_iter().collect();
-    rows.sort_by_key(|&(name, _)| name);
+        ControlFlow::Continue(())
+    });
+    latest.sort_by(|a, b| a.0.cmp(&b.0));
     let mut buf = Vec::new();
-    for (name, (t, data, k)) in rows {
+    for (name, (t, data, k)) in latest.iter().filter_map(|(n, l)| Some((n, l.as_ref()?))) {
         buf.extend_from_slice(b"{\"t\":");
-        put_seconds(&mut buf, t);
+        put_seconds(&mut buf, *t);
         buf.extend_from_slice(b",\"name\":");
         put_str(&mut buf, name);
         buf.extend_from_slice(b",\"value\":");
-        kinds[k].1.put_or_hex(&mut buf, data);
+        kinds[*k].put_or_hex(&mut buf, data);
         buf.extend_from_slice(b"}\n");
     }
     out.write_all(&buf)
 }
 
-struct Summary<'a> {
-    name: &'a str,
+struct Summary {
+    name: String,
     count: u64,
     min: f64,
     max: f64,
@@ -937,38 +1008,40 @@ struct Summary<'a> {
 }
 
 fn stats(log: &Log, args: &Args, out: &mut impl Write) -> io::Result<()> {
-    let (mut sums, mut index, mut live) = (Vec::<Summary>::new(), HashMap::new(), IdMap::default());
-    for r in log.records() {
-        if r.entry == 0 {
-            match control(r.data) {
-                Control::Start(id, name, ty, _) if args.filter.wants(name) && let Some(decode) = number(ty) => {
-                    let i = *index.entry(name).or_insert_with(|| {
-                        sums.push(Summary { name, count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0 });
-                        sums.len() - 1
-                    });
-                    live.insert(id, (i, decode));
-                }
-                Control::Start(id, ..) | Control::Finish(id) => {
-                    live.remove(&id);
-                }
-                _ => {}
+    let (mut sums, mut index, mut live) = (Vec::<Summary>::new(), HashMap::<String, usize>::new(), IdMap::default());
+    log.scan(&args.filter, |e| {
+        match e {
+            Event::Start(id, name, ty, _) if args.filter.wants(name) && let Some(decode) = number(ty) => {
+                let i = *index.entry(name.to_string()).or_insert_with(|| {
+                    sums.push(Summary { name: name.to_string(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0 });
+                    sums.len() - 1
+                });
+                live.insert(id, (i, decode));
             }
-        } else if let Some(&(i, decode)) = live.get(&r.entry)
-            && (args.start..=args.end).contains(&(r.timestamp as f64 / 1e6))
-            && let Some(v) = decode(r.data).filter(|v| v.is_finite())
-        {
-            let s = &mut sums[i];
-            s.count += 1;
-            s.min = s.min.min(v);
-            s.max = s.max.max(v);
-            s.sum += v;
+            Event::Start(id, ..) | Event::Finish(id) => {
+                live.remove(&id);
+            }
+            Event::Data(r) => {
+                if let Some(&(i, decode)) = live.get(&r.entry)
+                    && (args.start..=args.end).contains(&(r.timestamp as f64 / 1e6))
+                    && let Some(v) = decode(r.data).filter(|v| v.is_finite())
+                {
+                    let s = &mut sums[i];
+                    s.count += 1;
+                    s.min = s.min.min(v);
+                    s.max = s.max.max(v);
+                    s.sum += v;
+                }
+            }
+            Event::Metadata(..) => {}
         }
-    }
-    sums.sort_by_key(|s| s.name);
+        ControlFlow::Continue(())
+    });
+    sums.sort_by(|a, b| a.name.cmp(&b.name));
     let mut buf = Vec::new();
     for s in sums.iter().filter(|s| s.count > 0) {
         buf.extend_from_slice(b"{\"name\":");
-        put_str(&mut buf, s.name);
+        put_str(&mut buf, &s.name);
         buf.extend_from_slice(b",\"count\":");
         put_int(&mut buf, s.count);
         buf.extend_from_slice(b",\"min\":");
@@ -1004,21 +1077,23 @@ const VERSION: &str = concat!("wpilog2json ", env!("CARGO_PKG_VERSION"), "\n");
 
 const INFO_HELP: &str = "List entries with type, metadata, count and time range.
 
-Usage: wpilog2json info FILE [-e GLOB ...] [-x GLOB ...]
+Usage: wpilog2json info FILE [-e GLOB ...] [-x GLOB ...] [--owlet]
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
   -h, --help          Show this help
 ";
 
 const READ_HELP: &str = "Print records as JSON Lines: {t, name, value}.
 
-Usage: wpilog2json read FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N]
+Usage: wpilog2json read FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet]
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
       --every SEC     Per entry, skip records less than SEC after the last one printed
@@ -1028,22 +1103,24 @@ Options:
 
 const SNAPSHOT_HELP: &str = "Print each entry's latest value at a time, as JSON Lines: {t, name, value}.
 
-Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...]
+Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet]
 
 Options:
       --at SEC        Time in seconds
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
   -h, --help          Show this help
 ";
 
 const STATS_HELP: &str = "Print count, min, max and mean of numeric entries, as JSON Lines.
 
-Usage: wpilog2json stats FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
+Usage: wpilog2json stats FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet]
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
+      --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
   -h, --help          Show this help
@@ -1075,6 +1152,7 @@ struct Args {
     every: f64,
     limit: u64,
     at: f64,
+    owlet: bool,
 }
 
 fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
@@ -1103,7 +1181,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
         Cmd::Update => UPDATE_HELP,
     };
     let windowed = matches!(cmd, Cmd::Read | Cmd::Stats);
-    let (mut file, mut filter, mut at) = (None, Filter::default(), None);
+    let (mut file, mut filter, mut at, mut owlet) = (None, Filter::default(), None, false);
     let (mut start, mut end, mut every, mut limit) = (f64::NEG_INFINITY, f64::INFINITY, 0.0, 0);
     while let Some(arg) = p.next()? {
         match arg {
@@ -1116,6 +1194,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
             Long("every") if cmd == Cmd::Read => every = p.value()?.parse()?,
             Long("limit") if cmd == Cmd::Read => limit = p.value()?.parse()?,
             Long("at") if cmd == Cmd::Snapshot => at = Some(p.value()?.parse()?),
+            Long("owlet") => owlet = true,
             Value(v) if file.is_none() => file = Some(PathBuf::from(v)),
             _ => return Err(arg.unexpected()),
         }
@@ -1126,7 +1205,7 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
     if cmd == Cmd::Snapshot && at.is_none() {
         return Err("missing --at".into());
     }
-    Ok(Some(Args { cmd, file: file.unwrap_or_default(), filter, start, end, every, limit, at: at.unwrap_or_default() }))
+    Ok(Some(Args { cmd, file: file.unwrap_or_default(), filter, start, end, every, limit, at: at.unwrap_or_default(), owlet }))
 }
 
 enum Error {
@@ -1148,12 +1227,16 @@ fn run() -> Result<(), Error> {
     if !args.file.is_file() {
         return Err(Error::Fatal(format!("{shown} not found")));
     }
-    let converted = match args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot")) {
-        true => Some(hoot::to_wpilog(&args.file).map_err(Error::Fatal)?),
+    let is_hoot = args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot"));
+    let converted = match is_hoot && args.owlet {
+        true => Some(owlet::to_wpilog(&args.file).map_err(Error::Fatal)?),
         false => None,
     };
     let path = converted.as_ref().map_or(args.file.as_path(), |t| &t.0);
-    let log = Log::open(path).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?;
+    let log = match is_hoot && !args.owlet {
+        true => Log::Hoot(hoot::Hoot::open(&args.file).map_err(Error::Fatal)?),
+        false => Log::open(path).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?,
+    };
     #[cfg(target_os = "linux")]
     unsafe {
         libc::fcntl(1, libc::F_SETPIPE_SZ, 1 << 20);

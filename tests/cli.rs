@@ -350,13 +350,144 @@ fn file_errors() {
 
 #[test]
 fn hoot_errors() {
-    let mut old = [0; 71];
+    let mut old = [0; 81];
     old[70] = 5;
-    for (bytes, message) in [(&old[..], "before Phoenix 2024"), (b"short", "is not a valid hoot file")] {
-        let out = run(&["info", &save(&format!("{}.HOOT", bytes.len()), bytes)]);
+    let mut newer = std::fs::read(fixture("hoot-c21.hoot")).unwrap();
+    newer[70] = 22;
+    let cases: [(&[u8], &str, &[&str]); 4] = [
+        (&old, "before Phoenix 2024", &[]),
+        (&old, "before Phoenix 2024", &["--owlet"]),
+        (b"short", "is not a valid hoot file", &[]),
+        (&newer, "hoot compliancy 22 is not supported natively; rerun with --owlet", &[]),
+    ];
+    for (i, (bytes, message, flags)) in cases.into_iter().enumerate() {
+        let out = run(&[&["info", &save(&format!("err{i}.HOOT"), bytes)], flags].concat());
         assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message), "{}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn at(log: &str, name: &str, t: f64) -> Value {
+    read(&[log, "-e", name]).into_iter().find(|r| r["t"] == t).map(|r| r["value"].clone()).unwrap_or_default()
+}
+
+#[test]
+fn hoot_c19_custom_signals() {
+    let log = fixture("hoot-c19.hoot");
+    let strs: Vec<String> = values(&log, "str").iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let expected = [("A", 64), ("B", 63), ("C", 65), ("D", 66), ("E", 64), ("F", 2), ("G", 66)];
+    assert_eq!(strs, expected.map(|(c, n)| c.repeat(n)));
+    assert_eq!(values(&log, "ints")[4..], [json!([-84, -71, -58, -45, -32, -19, -6, 7]), json!([]), json!([-126, -113, -100, -87, -74, -61, -48, -35])]);
+    // Timestamps past 32 bits of microseconds.
+    assert_eq!(at(&log, "highTimestamp", 5000.330247), json!(-15.75));
+    let i = info(&log);
+    assert_eq!(i["extraHeader"], "Simulation");
+    assert_eq!(i["entries"][0], json!({"name": "highTimestamp", "type": "double", "metadata": {"units": "V"}, "count": 7, "first": 5000.199977, "last": 5000.456261}));
+}
+
+#[test]
+fn hoot_c21_device_and_custom_signals() {
+    let log = fixture("hoot-c21.hoot");
+    let position = read(&[&log, "-e", "Phoenix6/sim/TalonFX-9/Position"]);
+    assert_eq!(position.iter().rfind(|r| r["t"].as_f64().unwrap() < 0.820839).unwrap()["value"], json!(0.85400390625));
+    assert_eq!(at(&log, "Phoenix6/sim/TalonFX-9/Position", 0.820839), json!(-2.68701171875));
+    assert_eq!(values(&log, "names")[0], json!(["a", "beta", "µ", ""]));
+    assert_eq!(values(&log, "varying")[..3], [json!(["abcd", "α"]), json!(["w", "longer"]), json!(["abcd", "α"])]);
+    let entries = &info(&log)["entries"];
+    let entry = |name: &str| entries.as_array().unwrap().iter().find(|e| e["name"] == name).unwrap().clone();
+    assert_eq!(entry("voltage")["metadata"], json!({"units": "V"}));
+    assert_eq!(entry("Phoenix6/sim/TalonFX-9/Velocity")["metadata"], json!({"units": "rotations per second"}));
+    assert_eq!(entry("Phoenix6/sim/TalonFX-9/ControlMode")["type"], "string");
+}
+
+#[test]
+fn hoot_matches_owlet_export() {
+    // Owlet 26.70.0's export of hoot-c21.hoot. Owlet exports fewer samples, but each one it does must match.
+    let key = |r: &Value| (r["name"].as_str().unwrap().to_string(), r["t"].to_string(), r["value"].to_string());
+    let native: BTreeSet<_> = read(&[&fixture("hoot-c21.hoot")]).iter().map(key).collect();
+    let owlet = read(&[&fixture("hoot-c21.owlet-26.70.0.wpilog")]);
+    assert!(owlet.len() > 8000);
+    for r in &owlet {
+        assert!(native.contains(&key(r)), "{r}");
+    }
+    let types = |log: &str| -> BTreeSet<(String, String)> {
+        info(log)["entries"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().into(), e["type"].as_str().unwrap().into())).collect()
+    };
+    assert_eq!(types(&fixture("hoot-c21.hoot")), types(&fixture("hoot-c21.owlet-26.70.0.wpilog")));
+}
+
+#[test]
+fn hoot_c19_bus_name_from_header() {
+    let rio = fixture("hoot-c19-rio.hoot");
+    let buses = |log: &str| -> BTreeSet<String> {
+        info(log)["entries"].as_array().unwrap().iter().filter_map(|e| Some(e["name"].as_str()?.strip_prefix("Phoenix6/")?.split('/').next()?.to_string())).collect()
+    };
+    assert_eq!(buses(&rio), BTreeSet::from(["rio".to_string()]));
+    assert!(!values(&rio, "Phoenix6/rio/TalonFX-16/Velocity").is_empty());
+    let mut canivore = std::fs::read(&rio).unwrap();
+    canivore[..64].fill(0);
+    canivore[..11].copy_from_slice(b"581CANivore");
+    let canivore = save("canivore.hoot", &canivore);
+    assert_eq!(buses(&canivore), BTreeSet::from(["581CANivore".to_string()]));
+    assert_eq!(info(&canivore)["extraHeader"], "581CANivore");
+}
+
+#[test]
+fn hoot_talon_pid_faults_and_resets() {
+    let log = fixture("hoot-c21-talon-probe.hoot");
+    let talon = |signal: &str, t: f64| at(&log, &format!("Phoenix6/sim/TalonFX-9/{signal}"), t);
+    assert_eq!(talon("PIDTorqueCurrent_FeedForward", 2.180909), json!(-8.6));
+    assert_eq!(talon("PIDPosition_Reference", 2.180909), json!(10000.0));
+    assert_eq!(talon("PIDVelocity_ClosedLoopError", 2.180909), json!(-2.75));
+    assert_eq!(talon("ControlMode", 2.180909), json!("MotionMagicExpoVoltage"));
+    assert_eq!(talon("FaultField", 2.190909), json!(0x8200_0201u32 as f64));
+    assert_eq!(talon("StickyFaultField", 2.190909), json!(0x0401_0004 as f64));
+    assert_eq!(talon("Fault_RotorFault1", 2.190909), json!(1.0));
+    assert_eq!(talon("StickyFault_RotorFault1", 2.190909), json!(0.0));
+    assert_eq!(talon("Fault_RotorFault2", 2.190909), json!(0.0));
+    assert_eq!(talon("StickyFault_RotorFault2", 2.190909), json!(1.0));
+    // Startup frames count only after the device has sent telemetry, separately on each bus.
+    let resets = |bus: &str| -> Vec<(f64, i64)> {
+        read(&[&log, "-e", &format!("Phoenix6/{bus}/TalonFX-9/ResetCount")]).iter().map(|r| (r["t"].as_f64().unwrap(), r["value"].as_i64().unwrap())).collect()
+    };
+    assert_eq!(resets("sim"), [(0.131005, 0), (0.1311, 1), (0.1314, 2)]);
+    assert_eq!(resets("aux"), [(0.1312, 0), (0.1313, 1)]);
+}
+
+#[test]
+fn hoot_structs() {
+    let log = fixture("hoot-structs.hoot");
+    let poses = read(&[&log, "-e", "poses"]);
+    assert_eq!(info(&log)["entries"].as_array().unwrap().iter().find(|e| e["name"] == "poses").unwrap()["type"], "struct:Pose2d[]");
+    let pose = |x: f64, y: f64, r: f64| json!({"translation": {"x": x, "y": y}, "rotation": {"value": r}});
+    assert_eq!(poses[1]["value"], json!([pose(2.0, -1.0, 0.2)]));
+    assert_eq!(poses[2]["value"], json!([pose(4.0, -2.0, 0.4), pose(6.0, -4.0, 0.5)]));
+    let snap = lines(&["snapshot", &log, "--at", "100", "-e", "poses"]);
+    assert_eq!(snap.len(), 1);
+    assert!(snap[0]["value"].is_array());
+}
+
+#[test]
+fn hoot_truncated_keeps_complete_records() {
+    let bytes = std::fs::read(fixture("hoot-c19.hoot")).unwrap();
+    let log = save("truncated.hoot", &bytes[..bytes.len() - 5]);
+    assert_eq!(values(&log, "highTimestamp"), [-0.0, -5.25, -10.5, -15.75, -21.0, -26.25].map(|v| json!(v)));
+}
+
+#[test]
+fn hoot_filters_limit_and_stats() {
+    let log = fixture("hoot-c21.hoot");
+    let records = read(&[&log, "-e", "Phoenix6/*", "-x", "*Fault*", "--limit", "25"]);
+    assert_eq!(records.len(), 25);
+    assert!(records.iter().all(|r| r["name"].as_str().unwrap().starts_with("Phoenix6/") && !r["name"].as_str().unwrap().contains("Fault")));
+    let stats = lines(&["stats", &log, "-e", "*/SupplyVoltage"]);
+    assert_eq!(names(&stats), BTreeSet::from(["Phoenix6/sim/TalonFX-9/SupplyVoltage"]));
+    assert!(stats[0]["count"].as_u64().unwrap() > 0);
 }
 
 #[test]

@@ -33,10 +33,10 @@ The examples below use [jq](https://jqlang.org/). On Windows, install it with `w
 ## Usage
 
 ```sh
-wpilog2json info LOG [-e GLOB ...] [-x GLOB ...]
-wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N]
-wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...]
-wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC]
+wpilog2json info LOG [-e GLOB ...] [-x GLOB ...] [--owlet]
+wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet]
+wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet]
+wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet]
 wpilog2json update
 wpilog2json --version
 ```
@@ -97,7 +97,17 @@ Values that JSON can't represent (NaN and ±Infinity) are printed as `null`. Err
 
 ## Hoot files
 
-When you pass a `.hoot` file, `wpilog2json` converts it to wpilog with CTRE's [owlet](https://docs.ctr-electronics.com/cli-tools.html), then reads the result. The tool picks the owlet version that matches the log and downloads it from CTRE the first time you need it. The download goes into the same folder as the `wpilog2json` executable (`~/.cargo/bin` if you used `cargo install`), as `owlet-<version>-C<compliancy>`, and later runs reuse it. To get a newer owlet, delete that file. Owlet's progress output goes to stderr. Owlet is CTRE software, covered by [CTRE's license](https://raw.githubusercontent.com/CrossTheRoadElec/Phoenix-Releases/refs/heads/master/CTRE_LICENSE.txt).
+`wpilog2json` reads CTRE `.hoot` files directly, from compliancy 19 and 21 (Phoenix 26). It streams the file, so a 1 GB log needs little memory and no disk space. It handles the same commands and options as wpilog.
+
+- Custom signals (`SignalLogger.write*`), including structs and struct arrays, keep the names they were logged under. Units go into the metadata as `{"units": "V"}`.
+- Device signals are named like owlet's: `Phoenix6/<bus>/<device>-<id>/<signal>`, for example `Phoenix6/rio/TalonFX-16/Velocity`. The bus is `rio` for the roboRIO's bus. On a CANivore it is the CANivore's name. The decoder knows these device signals:
+  - TalonFX: status (voltages, currents, temperatures, position, velocity, acceleration, control mode, PID terms), faults, firmware version, motor constants, `Timestamp` and `ResetCount`
+  - CANcoder: `Position`, `Velocity`, `SupplyVoltage`
+  - Pigeon2: `Yaw`, `AngularVelocityZWorld`, `SupplyVoltage`
+- `read` prints records in file order, which is close to, but not exactly, time order. `snapshot` and `stats` don't depend on order.
+- A log that was cut off (for example, when the robot lost power) is read up to its last complete record.
+
+For other device signals, or other compliancy versions, add `--owlet`. This converts the log with CTRE's [owlet](https://docs.ctr-electronics.com/cli-tools.html) and reads the result. The tool picks the owlet version that matches the log and downloads it from CTRE the first time you need it. The download goes into the same folder as the `wpilog2json` executable (`~/.cargo/bin` if you used `cargo install`), as `owlet-<version>-C<compliancy>`, and later runs reuse it. To get a newer owlet, delete that file. Owlet's progress output goes to stderr. Owlet is CTRE software, covered by [CTRE's license](https://raw.githubusercontent.com/CrossTheRoadElec/Phoenix-Releases/refs/heads/master/CTRE_LICENSE.txt).
 
 ## Development
 
