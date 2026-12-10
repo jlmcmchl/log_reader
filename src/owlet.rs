@@ -20,7 +20,8 @@ impl Drop for TempFile {
 
 pub fn to_wpilog(hoot: &Path) -> Result<TempFile, String> {
     let owlet = owlet_path(compliancy(hoot)?)?;
-    let out = TempFile(std::env::temp_dir().join(format!("wpilog2json-{}.wpilog", std::process::id())));
+    let out =
+        TempFile(std::env::temp_dir().join(format!("wpilog2json-{}.wpilog", std::process::id())));
     let status = Command::new(&owlet)
         .arg(hoot)
         .arg(&out.0)
@@ -28,12 +29,17 @@ pub fn to_wpilog(hoot: &Path) -> Result<TempFile, String> {
         .stdout(io::stderr())
         .status()
         .map_err(|e| format!("cannot run {}: {e}", owlet.display()))?;
-    status.success().then_some(out).ok_or(format!("owlet failed with {status}"))
+    status
+        .success()
+        .then_some(out)
+        .ok_or(format!("owlet failed with {status}"))
 }
 
 fn compliancy(hoot: &Path) -> Result<u8, String> {
     let mut head = [0; 71];
-    File::open(hoot).and_then(|mut f| f.read_exact(&mut head)).map_err(|_| format!("{} is not a valid hoot file", hoot.display()))?;
+    File::open(hoot)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|_| format!("{} is not a valid hoot file", hoot.display()))?;
     match head[70] {
         ..6 => Err("hoot logs from before Phoenix 2024 are not supported".into()),
         c => Ok(c),
@@ -41,7 +47,11 @@ fn compliancy(hoot: &Path) -> Result<u8, String> {
 }
 
 pub(crate) fn version_key(version: &str) -> Vec<u64> {
-    version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(u64::MAX)).collect()
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap_or(u64::MAX))
+        .collect()
 }
 
 fn platform_key(os: &str, arch: &str) -> &'static str {
@@ -54,7 +64,10 @@ fn platform_key(os: &str, arch: &str) -> &'static str {
 }
 
 fn pick_owlet<'a>(index: &'a Value, compliancy: u8, key: &str) -> Option<&'a Value> {
-    let owlet = index["Tools"].as_array()?.iter().find(|t| t["Name"] == "owlet")?;
+    let owlet = index["Tools"]
+        .as_array()?
+        .iter()
+        .find(|t| t["Name"] == "owlet")?;
     owlet["Items"]
         .as_array()?
         .iter()
@@ -66,10 +79,17 @@ fn owlet_path(compliancy: u8) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
     let folder = exe.parent().ok_or("cannot find the executable's folder")?;
     let tail = format!("-C{compliancy}{EXE_SUFFIX}");
-    let cached = fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|e| {
-        let name = e.file_name().into_string().ok()?;
-        Some((version_key(name.strip_prefix("owlet-")?.strip_suffix(&tail)?), e.path()))
-    });
+    let cached = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((
+                version_key(name.strip_prefix("owlet-")?.strip_suffix(&tail)?),
+                e.path(),
+            ))
+        });
     match cached.max() {
         Some((_, path)) => Ok(path),
         None => download(folder, compliancy),
@@ -78,12 +98,22 @@ fn owlet_path(compliancy: u8) -> Result<PathBuf, String> {
 
 fn download(folder: &Path, compliancy: u8) -> Result<PathBuf, String> {
     let key = platform_key(OS, ARCH);
-    let index: Value = serde_json::from_slice(&get(INDEX)?).map_err(|e| format!("cannot read the owlet index: {e}"))?;
-    let item = pick_owlet(&index, compliancy, key).ok_or(format!("no owlet release supports hoot compliancy {compliancy} on {key}"))?;
-    let (version, url, sha1) = (item["Version"].as_str().unwrap_or_default(), &item["Urls"][key], &item["Urls"][format!("{key}-sha1")]);
+    let index: Value = serde_json::from_slice(&get(INDEX)?)
+        .map_err(|e| format!("cannot read the owlet index: {e}"))?;
+    let item = pick_owlet(&index, compliancy, key).ok_or(format!(
+        "no owlet release supports hoot compliancy {compliancy} on {key}"
+    ))?;
+    let (version, url, sha1) = (
+        item["Version"].as_str().unwrap_or_default(),
+        &item["Urls"][key],
+        &item["Urls"][format!("{key}-sha1")],
+    );
     eprintln!("downloading owlet {version} to {}", folder.display());
     let data = get(url.as_str().unwrap_or_default())?;
-    if sha1.as_str().is_none_or(|s| !s.eq_ignore_ascii_case(&sha1_smol::Sha1::from(&data).digest().to_string())) {
+    if sha1
+        .as_str()
+        .is_none_or(|s| !s.eq_ignore_ascii_case(&sha1_smol::Sha1::from(&data).digest().to_string()))
+    {
         return Err("owlet download failed its checksum".into());
     }
     let name = format!("owlet-{version}-C{compliancy}{EXE_SUFFIX}");
@@ -124,7 +154,10 @@ mod tests {
                 {"Version": "26.70.0", "Compliancy": 21, "Urls": urls},
             ]},
         ]});
-        assert_eq!(pick_owlet(&index, 19, "linuxx86-64").unwrap()["Version"], "26.10.0");
+        assert_eq!(
+            pick_owlet(&index, 19, "linuxx86-64").unwrap()["Version"],
+            "26.10.0"
+        );
         assert!(pick_owlet(&index, 5, "linuxx86-64").is_none());
         assert!(pick_owlet(&index, 19, "linuxarm64").is_none());
     }

@@ -31,12 +31,17 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 }
 
 pub fn update() -> Result<String, String> {
-    let exe = std::env::current_exe().and_then(fs::canonicalize).map_err(|e| format!("cannot find the executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("cannot find the executable: {e}"))?;
     let old = sibling(&exe, ".old");
     let _ = fs::remove_file(&old);
     let current = env!("CARGO_PKG_VERSION");
-    let release: Value = serde_json::from_slice(&get(LATEST)?).map_err(|e| format!("cannot read the latest release: {e}"))?;
-    let tag = release["tag_name"].as_str().ok_or("cannot read the latest release's version")?;
+    let release: Value = serde_json::from_slice(&get(LATEST)?)
+        .map_err(|e| format!("cannot read the latest release: {e}"))?;
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or("cannot read the latest release's version")?;
     if version_key(tag) <= version_key(current) {
         return Ok(format!("wpilog2json {current} is up to date"));
     }
@@ -62,11 +67,26 @@ mod tests {
 
     #[test]
     fn asset_names_match_release_targets() {
-        assert_eq!(asset_name("linux", "x86_64").unwrap(), "wpilog2json-linux-x86_64");
-        assert_eq!(asset_name("linux", "aarch64").unwrap(), "wpilog2json-linux-arm64");
-        assert_eq!(asset_name("windows", "x86_64").unwrap(), "wpilog2json-windows-x86_64.exe");
-        assert_eq!(asset_name("macos", "aarch64").unwrap(), "wpilog2json-macos-arm64");
-        assert_eq!(asset_name("macos", "x86_64").unwrap(), "wpilog2json-macos-x86_64");
+        assert_eq!(
+            asset_name("linux", "x86_64").unwrap(),
+            "wpilog2json-linux-x86_64"
+        );
+        assert_eq!(
+            asset_name("linux", "aarch64").unwrap(),
+            "wpilog2json-linux-arm64"
+        );
+        assert_eq!(
+            asset_name("windows", "x86_64").unwrap(),
+            "wpilog2json-windows-x86_64.exe"
+        );
+        assert_eq!(
+            asset_name("macos", "aarch64").unwrap(),
+            "wpilog2json-macos-arm64"
+        );
+        assert_eq!(
+            asset_name("macos", "x86_64").unwrap(),
+            "wpilog2json-macos-x86_64"
+        );
         assert!(asset_name("windows", "aarch64").is_none());
     }
 }

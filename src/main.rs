@@ -76,7 +76,11 @@ impl<'a> Iterator for Records<'a> {
         let size = le(&buf[1 + e..1 + e + s]) as usize;
         let data = buf[header..].get(..size)?;
         self.pos += header + size;
-        Some(Record { entry: le(&buf[1..1 + e]) as u32, timestamp: le(&buf[1 + e + s..header]) as i64, data })
+        Some(Record {
+            entry: le(&buf[1..1 + e]) as u32,
+            timestamp: le(&buf[1 + e + s..header]) as i64,
+            data,
+        })
     }
 }
 
@@ -86,7 +90,10 @@ fn map(path: &Path) -> Option<memmap2::Mmap> {
 
 fn wpilog_records(buf: &[u8]) -> Records<'_> {
     let start = 12 + le(&buf[8..12]) as usize;
-    Records { buf, pos: if start > buf.len() { usize::MAX } else { start } }
+    Records {
+        buf,
+        pos: if start > buf.len() { usize::MAX } else { start },
+    }
 }
 
 enum Log {
@@ -97,13 +104,20 @@ enum Log {
 impl Log {
     fn open(path: &Path) -> Option<Log> {
         let buf = map(path)?;
-        let valid = buf.len() >= 12 && &buf[..6] == b"WPILOG" && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
+        let valid = buf.len() >= 12
+            && &buf[..6] == b"WPILOG"
+            && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
         valid.then_some(Log::Wpilog(buf))
     }
 
     fn extra_header(&self) -> String {
         match self {
-            Log::Wpilog(buf) => String::from_utf8_lossy(buf[12..].get(..le(&buf[8..12]) as usize).unwrap_or_default()).into_owned(),
+            Log::Wpilog(buf) => String::from_utf8_lossy(
+                buf[12..]
+                    .get(..le(&buf[8..12]) as usize)
+                    .unwrap_or_default(),
+            )
+            .into_owned(),
             Log::Hoot(h) => h.name().to_string(),
         }
     }
@@ -148,7 +162,12 @@ fn control(d: &[u8]) -> Option<Event<'_>> {
     let id = || le(&d[1..5]) as u32;
     let mut rest = d.get(5..).unwrap_or_default();
     match (d.first(), d.len()) {
-        (Some(0), 17..) => Some(Event::Start(id(), read_str(&mut rest)?, read_str(&mut rest)?, read_str(&mut rest)?)),
+        (Some(0), 17..) => Some(Event::Start(
+            id(),
+            read_str(&mut rest)?,
+            read_str(&mut rest)?,
+            read_str(&mut rest)?,
+        )),
         (Some(1), 5) => Some(Event::Finish(id())),
         (Some(2), 9..) => Some(Event::Metadata(id(), read_str(&mut rest)?)),
         _ => None,
@@ -200,7 +219,10 @@ impl Prim {
     }
 
     fn signed(self) -> bool {
-        matches!(self, Prim::Char | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 | Prim::F32 | Prim::F64)
+        matches!(
+            self,
+            Prim::Char | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 | Prim::F32 | Prim::F64
+        )
     }
 }
 
@@ -216,7 +238,10 @@ struct Field {
 type Schemas = HashMap<String, Rc<Vec<Field>>>;
 
 fn split_word(s: &str) -> (&str, &str) {
-    s.split_at(s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len()))
+    s.split_at(
+        s.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(s.len()),
+    )
 }
 
 fn split_digits(s: &str) -> (&str, &str) {
@@ -230,7 +255,9 @@ fn saturating(digits: &str) -> u64 {
 fn parse_enum(body: &str) -> Result<HashMap<i64, String>, ()> {
     let mut enums = HashMap::new();
     for pair in body.split(',').filter(|p| !p.trim().is_empty()) {
-        let [k, v] = pair.split('=').collect::<Vec<_>>()[..] else { return Err(()) };
+        let [k, v] = pair.split('=').collect::<Vec<_>>()[..] else {
+            return Err(());
+        };
         enums.insert(v.trim().parse().map_err(|_| ())?, k.trim().to_string());
     }
     Ok(enums)
@@ -238,7 +265,10 @@ fn parse_enum(body: &str) -> Result<HashMap<i64, String>, ()> {
 
 fn parse_decl(decl: &str) -> Result<Option<Field>, ()> {
     let s = decl.trim();
-    let braced = s.strip_prefix("enum").map(str::trim_start).filter(|r| r.starts_with('{'));
+    let braced = s
+        .strip_prefix("enum")
+        .map(str::trim_start)
+        .filter(|r| r.starts_with('{'));
     let (body, s) = match braced.or(s.starts_with('{').then_some(s)) {
         Some(r) => match r[1..].split_once('}') {
             Some((body, rest)) => (body, rest.trim_start()),
@@ -286,7 +316,10 @@ fn parse_decl(decl: &str) -> Result<Option<Field>, ()> {
 }
 
 fn parse_schema(text: &str) -> Option<Vec<Field>> {
-    text.split(';').filter_map(|d| parse_decl(d).transpose()).collect::<Result<_, _>>().ok()
+    text.split(';')
+        .filter_map(|d| parse_decl(d).transpose())
+        .collect::<Result<_, _>>()
+        .ok()
 }
 
 /// Struct schemas by entry-name prefix. A wpilog is scanned for them up front. A hoot log is too big to
@@ -322,19 +355,33 @@ impl SchemaScan {
         match *e {
             Event::Start(id, name, _, _) => {
                 if let Some(i) = name.find(SCHEMA_PREFIX) {
-                    self.ids.insert(id, (name[..i].to_string(), name[i + SCHEMA_PREFIX.len()..].to_string()));
+                    self.ids.insert(
+                        id,
+                        (
+                            name[..i].to_string(),
+                            name[i + SCHEMA_PREFIX.len()..].to_string(),
+                        ),
+                    );
                 }
             }
             Event::Finish(id) => {
                 self.ids.remove(&id);
             }
             Event::Data(ref r) => {
-                let Some((prefix, name)) = self.ids.get(&r.entry) else { return };
-                let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else { return };
-                let i = self.scopes.iter().position(|(p, _)| p == prefix).unwrap_or_else(|| {
-                    self.scopes.push((prefix.to_string(), Schemas::new()));
-                    self.scopes.len() - 1
-                });
+                let Some((prefix, name)) = self.ids.get(&r.entry) else {
+                    return;
+                };
+                let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else {
+                    return;
+                };
+                let i = self
+                    .scopes
+                    .iter()
+                    .position(|(p, _)| p == prefix)
+                    .unwrap_or_else(|| {
+                        self.scopes.push((prefix.to_string(), Schemas::new()));
+                        self.scopes.len() - 1
+                    });
                 self.scopes[i].1.insert(name.to_string(), Rc::new(fields));
             }
             Event::Metadata(..) => {}
@@ -343,8 +390,16 @@ impl SchemaScan {
 }
 
 fn schemas_for(scopes: &[(String, Schemas)], name: &str) -> Schemas {
-    let mut merged: Schemas = scopes.iter().rev().flat_map(|(_, s)| s.iter().map(|(k, v)| (k.clone(), v.clone()))).collect();
-    if let Some((_, own)) = scopes.iter().filter(|(p, _)| name.starts_with(p.as_str())).max_by_key(|(p, _)| p.len()) {
+    let mut merged: Schemas = scopes
+        .iter()
+        .rev()
+        .flat_map(|(_, s)| s.iter().map(|(k, v)| (k.clone(), v.clone())))
+        .collect();
+    if let Some((_, own)) = scopes
+        .iter()
+        .filter(|(p, _)| name.starts_with(p.as_str()))
+        .max_by_key(|(p, _)| p.len())
+    {
         merged.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     merged
@@ -368,7 +423,14 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
         };
         out.extend_from_slice(&bytes[start..i]);
         if short.is_empty() {
-            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 15) as usize],
+            ]);
         } else {
             out.extend_from_slice(short);
         }
@@ -413,7 +475,11 @@ fn put_hex(out: &mut Vec<u8>, d: &[u8]) {
     out.push(b'"');
 }
 
-fn try_list<T>(out: &mut Vec<u8>, items: impl Iterator<Item = T>, mut put: impl FnMut(&mut Vec<u8>, T) -> Option<()>) -> Option<()> {
+fn try_list<T>(
+    out: &mut Vec<u8>,
+    items: impl Iterator<Item = T>,
+    mut put: impl FnMut(&mut Vec<u8>, T) -> Option<()>,
+) -> Option<()> {
     out.push(b'[');
     for (i, item) in items.enumerate() {
         if i > 0 {
@@ -425,7 +491,11 @@ fn try_list<T>(out: &mut Vec<u8>, items: impl Iterator<Item = T>, mut put: impl 
     Some(())
 }
 
-fn put_list<T>(out: &mut Vec<u8>, items: impl Iterator<Item = T>, mut put: impl FnMut(&mut Vec<u8>, T)) {
+fn put_list<T>(
+    out: &mut Vec<u8>,
+    items: impl Iterator<Item = T>,
+    mut put: impl FnMut(&mut Vec<u8>, T),
+) {
     try_list(out, items, |out, item| {
         put(out, item);
         Some(())
@@ -460,21 +530,36 @@ fn put_json(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-fn put_named(out: &mut Vec<u8>, enums: &HashMap<i64, String>, key: impl FnOnce() -> Option<i64>, fallback: impl FnOnce(&mut Vec<u8>)) {
-    match (!enums.is_empty()).then(key).flatten().and_then(|k| enums.get(&k)) {
+fn put_named(
+    out: &mut Vec<u8>,
+    enums: &HashMap<i64, String>,
+    key: impl FnOnce() -> Option<i64>,
+    fallback: impl FnOnce(&mut Vec<u8>),
+) {
+    match (!enums.is_empty())
+        .then(key)
+        .flatten()
+        .and_then(|k| enums.get(&k))
+    {
         Some(name) => put_str(out, name),
         None => fallback(out),
     }
 }
 
 fn float_key(v: f64) -> Option<i64> {
-    (v.fract() == 0.0 && (-9.223372036854776e18..9.223372036854776e18).contains(&v)).then_some(v as i64)
+    (v.fract() == 0.0 && (-9.223372036854776e18..9.223372036854776e18).contains(&v))
+        .then_some(v as i64)
 }
 
 fn put_prim(out: &mut Vec<u8>, prim: Prim, b: &[u8], enums: &HashMap<i64, String>) {
     let raw = le(b);
     match prim {
-        Prim::Bool => put_named(out, enums, || Some((b[0] != 0) as i64), |out| put_bool(out, b[0] != 0)),
+        Prim::Bool => put_named(
+            out,
+            enums,
+            || Some((b[0] != 0) as i64),
+            |out| put_bool(out, b[0] != 0),
+        ),
         Prim::F32 => {
             let v = f32::from_bits(raw as u32) as f64;
             put_named(out, enums, || float_key(v), |out| put_f64(out, v))
@@ -483,10 +568,19 @@ fn put_prim(out: &mut Vec<u8>, prim: Prim, b: &[u8], enums: &HashMap<i64, String
             let v = f64::from_bits(raw);
             put_named(out, enums, || float_key(v), |out| put_f64(out, v))
         }
-        Prim::U64 => put_named(out, enums, || i64::try_from(raw).ok(), |out| put_int(out, raw)),
+        Prim::U64 => put_named(
+            out,
+            enums,
+            || i64::try_from(raw).ok(),
+            |out| put_int(out, raw),
+        ),
         _ => {
             let shift = 64 - 8 * b.len() as u32;
-            let v = if prim.signed() { ((raw << shift) as i64) >> shift } else { raw as i64 };
+            let v = if prim.signed() {
+                ((raw << shift) as i64) >> shift
+            } else {
+                raw as i64
+            };
             put_named(out, enums, || Some(v), |out| put_int(out, v))
         }
     }
@@ -502,7 +596,10 @@ struct Node {
 }
 
 fn tree(schemas: &Schemas, root: &str) -> Vec<Option<Node>> {
-    let (mut names, mut index) = (vec![root.to_string()], HashMap::from([(root.to_string(), 0)]));
+    let (mut names, mut index) = (
+        vec![root.to_string()],
+        HashMap::from([(root.to_string(), 0)]),
+    );
     let mut nodes = Vec::new();
     while nodes.len() < names.len() {
         let node = schemas.get(&names[nodes.len()]).map(|fields| {
@@ -516,14 +613,24 @@ fn tree(schemas: &Schemas, root: &str) -> Vec<Option<Node>> {
                     }),
                 })
                 .collect();
-            Node { fields: fields.clone(), subs }
+            Node {
+                fields: fields.clone(),
+                subs,
+            }
         });
         nodes.push(node);
     }
     nodes
 }
 
-fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+fn put_struct(
+    out: &mut Vec<u8>,
+    tree: &[Option<Node>],
+    node: usize,
+    d: &[u8],
+    pos: &mut usize,
+    depth: usize,
+) -> Option<()> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -538,13 +645,20 @@ fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], p
         if f.bits > 0 {
             let prim = f.prim?;
             let size = prim.size();
-            let fits = |&(s, _, used): &(usize, u64, u64)| used.saturating_add(f.bits) <= s as u64 * 8 && (prim == Prim::Bool || s == size);
+            let fits = |&(s, _, used): &(usize, u64, u64)| {
+                used.saturating_add(f.bits) <= s as u64 * 8 && (prim == Prim::Bool || s == size)
+            };
             if !bucket.as_ref().is_some_and(fits) {
                 bucket = Some((size, le(clamp(d, *pos, size)), 0));
                 *pos = pos.saturating_add(size);
             }
             let (_, word, used) = bucket.as_mut()?;
-            let value = shr(*word, *used) & if f.bits >= 64 { u64::MAX } else { (1 << f.bits) - 1 };
+            let value = shr(*word, *used)
+                & if f.bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1 << f.bits) - 1
+                };
             *used = used.saturating_add(f.bits);
             if prim == Prim::Bool {
                 put_bool(out, value != 0);
@@ -552,7 +666,12 @@ fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], p
             }
             let negative = prim.signed() && f.bits <= 64 && shr(value, f.bits - 1) != 0;
             let v = value as i128 - if negative { 1i128 << f.bits } else { 0 };
-            put_named(out, &f.enums, || i64::try_from(v).ok(), |out| put_int(out, v));
+            put_named(
+                out,
+                &f.enums,
+                || i64::try_from(v).ok(),
+                |out| put_int(out, v),
+            );
             continue;
         }
         bucket = None;
@@ -569,7 +688,9 @@ fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], p
                 let bytes = d.get(*pos..pos.checked_add(n.checked_mul(size)?)?)?;
                 *pos += bytes.len();
                 if f.count > 0 {
-                    put_list(out, bytes.chunks_exact(size), |out, b| put_prim(out, prim, b, &f.enums));
+                    put_list(out, bytes.chunks_exact(size), |out, b| {
+                        put_prim(out, prim, b, &f.enums)
+                    });
                 } else {
                     put_prim(out, prim, bytes, &f.enums);
                 }
@@ -578,7 +699,9 @@ fn put_struct(out: &mut Vec<u8>, tree: &[Option<Node>], node: usize, d: &[u8], p
                 let sub = subs[i];
                 tree[sub].as_ref()?;
                 if f.count > 0 {
-                    try_list(out, 0..n, |out, _| put_struct(out, tree, sub, d, pos, depth + 1))?;
+                    try_list(out, 0..n, |out, _| {
+                        put_struct(out, tree, sub, d, pos, depth + 1)
+                    })?;
                 } else {
                     put_struct(out, tree, sub, d, pos, depth + 1)?;
                 }
@@ -615,7 +738,9 @@ fn scalar<const N: usize>(d: &[u8]) -> Option<[u8; N]> {
 }
 
 fn array<const N: usize>(d: &[u8]) -> Option<impl Iterator<Item = [u8; N]> + '_> {
-    d.len().is_multiple_of(N).then(|| d.as_chunks::<N>().0.iter().copied())
+    d.len()
+        .is_multiple_of(N)
+        .then(|| d.as_chunks::<N>().0.iter().copied())
 }
 
 fn strings(d: &[u8]) -> Option<Vec<&str>> {
@@ -624,7 +749,9 @@ fn strings(d: &[u8]) -> Option<Vec<&str>> {
     if n > rest.len() / 4 {
         return None;
     }
-    let items = (0..n).map(|_| read_str(&mut rest)).collect::<Option<Vec<_>>>()?;
+    let items = (0..n)
+        .map(|_| read_str(&mut rest))
+        .collect::<Option<Vec<_>>>()?;
     rest.is_empty().then_some(items)
 }
 
@@ -659,7 +786,13 @@ impl Kind {
             "string[]" => Kind::StringArray,
             "json" => Kind::Json,
             _ => match ty.strip_prefix("struct:") {
-                Some(s) => Kind::Struct(tree(&schemas_for(scopes, name), s.strip_suffix("[]").unwrap_or(s)), ty.ends_with("[]")),
+                Some(s) => Kind::Struct(
+                    tree(
+                        &schemas_for(scopes, name),
+                        s.strip_suffix("[]").unwrap_or(s),
+                    ),
+                    ty.ends_with("[]"),
+                ),
                 None => Kind::Raw,
             },
         }
@@ -673,11 +806,20 @@ impl Kind {
             Kind::Double => put_f64(out, f64::from_le_bytes(scalar(d)?)),
             Kind::Str => put_str(out, std::str::from_utf8(d).ok()?),
             Kind::BooleanArray => put_list(out, d.iter(), |out, &b| put_bool(out, b != 0)),
-            Kind::IntegerArray => put_list(out, array(d)?, |out, b| put_int(out, i64::from_le_bytes(b))),
-            Kind::FloatArray => put_list(out, array(d)?, |out, b| put_f64(out, f32::from_le_bytes(b) as f64)),
-            Kind::DoubleArray => put_list(out, array(d)?, |out, b| put_f64(out, f64::from_le_bytes(b))),
+            Kind::IntegerArray => {
+                put_list(out, array(d)?, |out, b| put_int(out, i64::from_le_bytes(b)))
+            }
+            Kind::FloatArray => put_list(out, array(d)?, |out, b| {
+                put_f64(out, f32::from_le_bytes(b) as f64)
+            }),
+            Kind::DoubleArray => {
+                put_list(out, array(d)?, |out, b| put_f64(out, f64::from_le_bytes(b)))
+            }
             Kind::StringArray => put_list(out, strings(d)?.into_iter(), put_str),
-            Kind::Json => put_json(out, &serde_json::from_str(std::str::from_utf8(d).ok()?).ok()?),
+            Kind::Json => put_json(
+                out,
+                &serde_json::from_str(std::str::from_utf8(d).ok()?).ok()?,
+            ),
             Kind::Struct(tree, array) => put_struct_value(out, tree, *array, d)?,
             Kind::Raw => put_hex(out, d),
         }
@@ -803,7 +945,9 @@ fn read(log: &Log, args: &Args, out: &mut (impl Write + Send)) -> io::Result<()>
             io::Result::Ok(())
         });
         format_records(log, args, |buf| {
-            let next = empty_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(1 << 21));
+            let next = empty_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(1 << 21));
             full.send(std::mem::replace(buf, next)).is_ok()
         });
         drop(full);
@@ -834,7 +978,9 @@ fn format_records(log: &Log, args: &Args, mut flush: impl FnMut(&mut Vec<u8>) ->
                 live.remove(&id);
             }
             Event::Data(r) => {
-                let Some((head, kind, last)) = live.get_mut(&r.entry) else { return ControlFlow::Continue(()) };
+                let Some((head, kind, last)) = live.get_mut(&r.entry) else {
+                    return ControlFlow::Continue(());
+                };
                 if stamp_ts != Some(r.timestamp) {
                     let t = r.timestamp as f64 / 1e6;
                     inside = args.start <= t && t <= args.end;
@@ -878,12 +1024,23 @@ struct Stat {
 }
 
 fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Result<()> {
-    let (mut stats, mut index, mut live) = (Vec::<Stat>::new(), HashMap::<String, usize>::new(), IdMap::default());
+    let (mut stats, mut index, mut live) = (
+        Vec::<Stat>::new(),
+        HashMap::<String, usize>::new(),
+        IdMap::default(),
+    );
     log.scan(filter, |e| {
         match e {
             Event::Start(id, name, ty, meta) if filter.wants(name) => {
                 let i = *index.entry(name.to_string()).or_insert_with(|| {
-                    stats.push(Stat { name: name.to_string(), ty: String::new(), meta: String::new(), count: 0, first: i64::MAX, last: i64::MIN });
+                    stats.push(Stat {
+                        name: name.to_string(),
+                        ty: String::new(),
+                        meta: String::new(),
+                        count: 0,
+                        first: i64::MAX,
+                        last: i64::MIN,
+                    });
                     stats.len() - 1
                 });
                 if stats[i].count == 0 {
@@ -951,7 +1108,10 @@ fn snapshot(log: &Log, filter: &Filter, at: f64, out: &mut impl Write) -> io::Re
     let mut schemas = SchemaScan::new(log);
     // Entries that share a name share a slot, which holds the latest record's time, value and entry kind.
     let (mut kinds, mut live) = (Vec::new(), IdMap::default());
-    let (mut slots, mut latest) = (HashMap::<String, usize>::new(), Vec::<(String, Option<(i64, Vec<u8>, usize)>)>::new());
+    let (mut slots, mut latest) = (
+        HashMap::<String, usize>::new(),
+        Vec::<(String, Option<(i64, Vec<u8>, usize)>)>::new(),
+    );
     log.scan(filter, |e| {
         schemas.observe(&e);
         match e {
@@ -1008,12 +1168,25 @@ struct Summary {
 }
 
 fn stats(log: &Log, args: &Args, out: &mut impl Write) -> io::Result<()> {
-    let (mut sums, mut index, mut live) = (Vec::<Summary>::new(), HashMap::<String, usize>::new(), IdMap::default());
+    let (mut sums, mut index, mut live) = (
+        Vec::<Summary>::new(),
+        HashMap::<String, usize>::new(),
+        IdMap::default(),
+    );
     log.scan(&args.filter, |e| {
         match e {
-            Event::Start(id, name, ty, _) if args.filter.wants(name) && let Some(decode) = number(ty) => {
+            Event::Start(id, name, ty, _)
+                if args.filter.wants(name)
+                    && let Some(decode) = number(ty) =>
+            {
                 let i = *index.entry(name.to_string()).or_insert_with(|| {
-                    sums.push(Summary { name: name.to_string(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0 });
+                    sums.push(Summary {
+                        name: name.to_string(),
+                        count: 0,
+                        min: f64::INFINITY,
+                        max: f64::NEG_INFINITY,
+                        sum: 0.0,
+                    });
                     sums.len() - 1
                 });
                 live.insert(id, (i, decode));
@@ -1101,7 +1274,8 @@ Options:
   -h, --help          Show this help
 ";
 
-const SNAPSHOT_HELP: &str = "Print each entry's latest value at a time, as JSON Lines: {t, name, value}.
+const SNAPSHOT_HELP: &str =
+    "Print each entry's latest value at a time, as JSON Lines: {t, name, value}.
 
 Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet]
 
@@ -1205,7 +1379,17 @@ fn parse(help: &mut &'static str) -> Result<Option<Args>, lexopt::Error> {
     if cmd == Cmd::Snapshot && at.is_none() {
         return Err("missing --at".into());
     }
-    Ok(Some(Args { cmd, file: file.unwrap_or_default(), filter, start, end, every, limit, at: at.unwrap_or_default(), owlet }))
+    Ok(Some(Args {
+        cmd,
+        file: file.unwrap_or_default(),
+        filter,
+        start,
+        end,
+        every,
+        limit,
+        at: at.unwrap_or_default(),
+        owlet,
+    }))
 }
 
 enum Error {
@@ -1227,7 +1411,10 @@ fn run() -> Result<(), Error> {
     if !args.file.is_file() {
         return Err(Error::Fatal(format!("{shown} not found")));
     }
-    let is_hoot = args.file.extension().is_some_and(|e| e.eq_ignore_ascii_case("hoot"));
+    let is_hoot = args
+        .file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("hoot"));
     let converted = match is_hoot && args.owlet {
         true => Some(owlet::to_wpilog(&args.file).map_err(Error::Fatal)?),
         false => None,
@@ -1235,7 +1422,8 @@ fn run() -> Result<(), Error> {
     let path = converted.as_ref().map_or(args.file.as_path(), |t| &t.0);
     let log = match is_hoot && !args.owlet {
         true => Log::Hoot(hoot::Hoot::open(&args.file).map_err(Error::Fatal)?),
-        false => Log::open(path).ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?,
+        false => Log::open(path)
+            .ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?,
     };
     #[cfg(target_os = "linux")]
     unsafe {
@@ -1259,7 +1447,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Usage(help, message)) => {
-            let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap_or_default();
+            let usage = help
+                .lines()
+                .find(|l| l.starts_with("Usage:"))
+                .unwrap_or_default();
             eprintln!("error: {message}\n\n{usage}\n\nFor more information, try '--help'.");
             ExitCode::from(2)
         }
